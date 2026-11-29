@@ -1,0 +1,23 @@
+# Added at the owner's request. GitHub has no built-in auto-update for forks.
+# Every day this asks GitHub to merge the original repo's main into this fork's main.
+# It uses no outside actions and no stored keys. It can also be run by hand from the Actions tab.
+# If the original changes files under .github/workflows, GitHub may refuse the automatic merge;
+# in that case use "Sync fork" on the repo page.
+name: Auto-sync fork with the original
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge the original's main into this fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/${{ github.repository }}/merge-upstream" -f branch=main
