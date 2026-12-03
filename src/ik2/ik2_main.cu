@@ -62,6 +62,7 @@
 #include <psapi.h>
 #ifndef MAYA_USE_HIP
 #include <dxgi1_4.h>   // (the process's pinning budget: win_pin_budget)
+#include "maya/core/win_pin_plan.hpp"   // (the margin kept under it, #1378)
 #endif
 #include <io.h>
 #include <process.h>
@@ -237,7 +238,27 @@ struct Mat {
     uint8_t* raw = nullptr;     // IK2_DENSE=q8: the blocks, one token's products straight over them
     uint16_t* f16 = nullptr;    // else (the default): an FP16 copy, every product a cuBLAS GEMM - measured faster on an
     int type = 0, N = 0, K = 0; // RTX PRO 6000 (16 against 21 ms a token), for 4 GiB more VRAM
+    // A fused projection whose parts are of different block types (a file with a type a tensor): the parts, each a
+    // matrix of its own kept as its blocks, in row order - q8, raw and f16 are then null and the rows [seg_r0,
+    // seg_r0 + N) of the parts are this matrix's (for_segs).
+    const Mat* seg = nullptr;
+    int nseg = 0, seg_r0 = 0;
 };
+// the parts of the rows [r0, r0 + n) of a matrix kept in parts: f(the part's rows, their first row less r0)
+template <class F>
+void for_segs(const Mat& m, int r0, int n, F&& f) {
+    const int a = m.seg_r0 + r0, b = a + n;
+    for (int i = 0, s0 = 0; i < m.nseg; s0 += m.seg[i].N, ++i) {
+        const int lo = std::max(a, s0), hi = std::min(b, s0 + m.seg[i].N);
+        if (lo >= hi) continue;
+        Mat part = m.seg[i];
+        part.N = hi - lo;
+        const int skip = lo - s0;
+        if (part.q8) part.q8 += (size_t) skip * part.K, part.q8d += (size_t) skip * (part.K >> 5);
+        else part.raw += (size_t) skip * (part.K / k::block_values(part.type)) * k::block_bytes(part.type);
+        f(part, lo - a);
+    }
+}
 
 struct Layer {
     int dev = 0;   // the GPU it runs on (--gpus: the layers in equal runs)
@@ -420,6 +441,15 @@ template <class T>
 T* dalloc(size_t n, int line = __builtin_LINE()) {
     static const int trace = getenv("IK2_VRAM_TRACE") ? std::atoi(getenv("IK2_VRAM_TRACE")) : 0;
     T* p = nullptr;
+#ifdef MAYA_USE_SYCL   // (Intel: an allocation above the most the GPU gives in one is named as that, not as a full card)
+    if (n * sizeof(T) > maya::sycl_compat::max_alloc() && cudaMalloc(&p, n * sizeof(T)) != cudaSuccess) {
+        char m[200];
+        std::snprintf(m, sizeof m, "one allocation of %.2f GiB (line %d) is more than this GPU gives in one (%.2f GiB)",
+                      n * sizeof(T) / 1073741824.0, line, maya::sycl_compat::max_alloc() / 1073741824.0);
+        die(m);
+    }
+    if (!p)
+#endif
     CU(cudaMalloc(&p, std::max<size_t>(1, n) * sizeof(T)));
     if (trace && (trace >= 2 || n * sizeof(T) >= ((size_t) 1 << 20))) {
         size_t f = 0, t = 0;
@@ -446,6 +476,21 @@ uint8_t* g_stage = nullptr;   // a raw tensor on its way to its FP16 decode
 size_t g_stage_bytes = 0;
 
 bool g_dense_q8 = false;
+#ifdef MAYA_USE_SYCL
+// (Intel: an error of the device's runtime that nothing caught is said in words before the process ends)
+static const bool g_said_on_terminate = (std::set_terminate([] {
+    try {
+        if (const std::exception_ptr e = std::current_exception()) std::rethrow_exception(e);
+        std::fprintf(stderr, "maya-ik2: stopped without an error to name\n");
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "maya-ik2: %s\n", e.what());
+    } catch (...) {
+        std::fprintf(stderr, "maya-ik2: an error of an unknown kind\n");
+    }
+    std::fflush(nullptr);
+    std::_Exit(3);
+}), true);
+#endif
 // The KV cache in FP16 (IK2_KV=fp8: E4M3, half the bytes).  Against ref/inkling2.py over 48 tokens FP16 kept every
 // top-1 token (KL mean 8.5e-4) and FP8 changed 5 (KL 8.3e-3): Inkling's router is full of near-ties, so FP8's 1.5% in
 // layer 0's attention output already moves 7 of 48 tokens' experts.  The full layers' cache is 32 KB a token in FP16.
@@ -563,6 +608,28 @@ static bool win_keep_fits(size_t need, std::string& why) {
     return true;
 }
 #endif
+// What the system still lets this process pin for the GPU, where that is known: Windows with an NVIDIA card (read as
+// above; no pin is tried to find it - #1378: after a pin Windows refused the card refused every allocation of the
+// load).  IK2_PIN_BUDGET_GB=N: N GiB as if read, on any system (tests).  False: not known - Linux, AMD, no reading.
+static bool pin_budget_left(uint64_t& left) {
+    if (const char* e = getenv("IK2_PIN_BUDGET_GB"); e && *e) {
+        left = (uint64_t) (std::max(0.0, std::atof(e)) * 1073741824.0);
+        return true;
+    }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+    uint64_t wb = 0, wu = 0;
+    if (win_pin_budget(wb, wu) && wb != 0) {
+        left = wb > wu ? wb - wu : 0;
+        return true;
+    }
+#endif
+    return false;
+}
+// (the part of that budget the experts leave alone: what the load pins after them - IK2_PIN_ROOM_MB, 1024)
+static size_t pin_budget_room() {
+    const char* e = getenv("IK2_PIN_ROOM_MB");
+    return (size_t) (std::max(0.0, e && *e ? std::atof(e) : 1024.0) * 1048576.0);
+}
 // Q8_0 blocks (2 bytes of FP16 scale, 32 int8 values) taken apart into m.q8 / m.q8d on the device; false if the
 // matrix cannot be kept so (another type, or K not a multiple of 128)
 bool upload_planar(Mat& m, const std::vector<const uint8_t*>& parts, const std::vector<size_t>& part_values) {
@@ -664,10 +731,10 @@ void unpack_segments(const float* src, int T, const std::initializer_list<std::p
     }
     if (vec) {
         const dim3 grid((unsigned) ((off / 4 + 255) / 256), (unsigned) T);
-        unpack_segments4_kernel<<<grid, 256, 0, s>>>((const float4*) src, T, p);
+        MAYA_LAUNCH(grid, 256, s, unpack_segments4_kernel)((const float4*) src, T, p);
     } else {
         const dim3 grid((unsigned) ((off + 255) / 256), (unsigned) T);
-        unpack_segments_kernel<<<grid, 256, 0, s>>>(src, T, p);
+        MAYA_LAUNCH(grid, 256, s, unpack_segments_kernel)(src, T, p);
     }
 }
 
@@ -725,10 +792,18 @@ bool try_load_fused_raw(const Shards& S, const std::vector<MatPart>& parts, int 
         if (t->elements() != (uint64_t) pt.N * Kd) die(pt.name + ": " + std::to_string(t->elements()) + " values");
         if (!k::block_values((int) t->type) || Kd % k::block_values((int) t->type))
             die(pt.name + ": type " + t->type_name() + " not read here");
-        if (ty < 0) ty = (int) t->type;
-        else if (ty != (int) t->type) return false;
+        if (ty == -1) ty = (int) t->type;
+        else if (ty != (int) t->type) ty = -2;   // (-2: the parts' types differ)
         N_tot += pt.N;
         nb_tot += tensor_bytes(*t);
+    }
+    if (ty == -2) {   // (the parts' types differ: each part its own blocks, the matrix their list)
+        Mat* segs = new Mat[parts.size()];
+        for (size_t i = 0; i < parts.size(); ++i) segs[i] = load_mat(S, parts[i].name, parts[i].N, Kd);
+        out = Mat{};
+        out.type = -1, out.N = N_tot, out.K = Kd;
+        out.seg = segs, out.nseg = (int) parts.size();
+        return true;
     }
     out = Mat{};
     out.type = ty;
@@ -752,12 +827,28 @@ bool try_load_fused_raw(const Shards& S, const std::vector<MatPart>& parts, int 
 
 // one token's product over a dense matrix kept as the GGUF's blocks, or planar
 void mv1(const Mat& m, const float* x, float* y) {
+    if (m.nseg) {
+        for_segs(m, 0, m.N, [&](const Mat& part, int r) { mv1(part, x, y + r); });
+        return;
+    }
     if (m.q8) k::mv_q8p(m.q8, m.q8d, m.N, m.K, x, y, g_s);
     else k::mv_blocks(m.type, m.raw, m.N, m.K, x, y, g_s);
 }
 // ... with up to two short convs on its rows: the planar Q8 product has them as its epilogue (a launch less each;
 // those rows of y are then not written), any other matrix gets the product and then the convs
 void mv1c(const Mat& m, const float* x, float* y, const k::MvConv& c0, const k::MvConv& c1 = k::MvConv{}) {
+    if (m.nseg) {   // (a conv's rows are a part's: it rides that part's product)
+        for_segs(m, 0, m.N, [&](const Mat& part, int r) {
+            k::MvConv cv[2] = {c0, c1};
+            for (k::MvConv& v : cv) {
+                if (v.n && v.r0 >= r && v.r0 + v.n <= r + part.N) v.r0 -= r;
+                else if (v.n && v.r0 < r + part.N && v.r0 + v.n > r) die("a short conv's rows across two parts of a matrix");
+                else v = k::MvConv{};
+            }
+            mv1c(part, x, y + r, cv[0], cv[1]);
+        });
+        return;
+    }
     if (m.q8) {
         k::mv_q8p_conv(m.q8, m.q8d, m.N, m.K, x, y, c0, c1, g_s);
         return;
@@ -772,6 +863,10 @@ size_t g_w16_n = 0;          // values it holds
 // Y [T][N] = X [T][K] . W^T: one token straight over the blocks (x32), more through an FP16 decode and a GEMM (x16).
 // A matrix larger than the decode buffer (the head: its few rows of logits) goes a token at a time over its blocks.
 void matmul(const Mat& m, const float* x32, const uint16_t* x16, int T, float* Y, int ldy) {
+    if (m.nseg) {
+        for_segs(m, 0, m.N, [&](const Mat& part, int r) { matmul(part, x32, x16, T, Y + r, ldy); });
+        return;
+    }
     if (m.f16) {
         gemm16(m.f16, m.N, m.K, x16, T, Y, ldy);
         return;
@@ -909,7 +1004,19 @@ struct ExpertCache {
         size_t slot_bytes = 0;
         int n_slots = 0, prob_cap = 0, n_layers = 0;
         int n_active = 0;               // slots in use as cache; [n_active, n_slots) lent out (lend)
-        uint8_t* data = nullptr;
+        uint8_t* data = nullptr;        // the slots [0, first) - all of them where the pool is one allocation
+        // (a pool larger than the GPU gives in one allocation - an Arc A-series card on native Linux, 4 GiB: its
+        //  slots [first + i * per, + per) in more[i], every piece whole slots; the pieces after the first are full,
+        //  so the slots a lend takes from the end lie in one)
+        int first = 0, per = 0;
+        std::vector<uint8_t*> more;
+        uint8_t* at(int s) const {
+            if (s < first) return data + (size_t) s * slot_bytes;
+            const int r = s - first;
+            return more[(size_t) (r / per)] + (size_t) (r % per) * slot_bytes;
+        }
+        // the slots from the end that lie in one allocation with the last active one (all of them: one allocation)
+        int lend_room() const { return more.empty() || n_active <= first ? n_active : (n_active - first - 1) % per + 1; }
         std::vector<int> owner;         // slot -> expert idx (l * E + e), -1 if free
         std::vector<uint64_t> used;     // slot -> last tick
         std::vector<uint64_t> sseq;     // slot -> lazy batch seq (0: none)
@@ -932,6 +1039,7 @@ struct ExpertCache {
     // the offload path's tier (set before init): the pools are only what the profile is worth a byte - no minimum
     // of a layer's experts (prompts take their misses through the staging ring, run_prefill_moe), none merged
     bool tier_only = false;
+    bool cache_min = false;   // (tier_only's pools planned with the cache path's least all the same - #1378)
     int tp = -1;         // IK2_TP: this GPU's half of every expert (its index), not whole experts
     uint64_t tick = 0, hits = 0, misses = 0, bytes_up = 0;
     double t_up = 0;
@@ -1095,7 +1203,8 @@ struct ExpertCache {
             for (const auto& g : grps) s += (size_t) std::min(E, (int) g.layers.size() * E) * g.sb;
             return s;
         };
-        while (grps.size() > 1 && ((!tier_only && min_req_bytes() > budget) || grps.size() > 4)) {
+        const bool no_min = tier_only && !cache_min;   // (the offload path's tier: no least a pool)
+        while (grps.size() > 1 && ((!no_min && min_req_bytes() > budget) || grps.size() > 4)) {
             size_t best_waste = SIZE_MAX;
             size_t best_i = 0;
             for (size_t i = 0; i + 1 < grps.size(); ++i) {
@@ -1106,12 +1215,12 @@ struct ExpertCache {
                                            grps[best_i].layers.end());
             grps.erase(grps.begin() + (ptrdiff_t) best_i);
         }
-        const size_t hard_min = tier_only ? 0 : min_req_bytes();
+        const size_t hard_min = no_min ? 0 : min_req_bytes();
         if (hard_min > budget)
             die("--cache-gb too small: need at least " + std::to_string((hard_min + (1 << 20) - 1) >> 20) + " MiB");
         size_t soft_min = 0;
         for (const auto& g : grps) soft_min += (size_t) std::min(E + 16, (int) g.layers.size() * E) * g.sb;
-        const int min_base = tier_only ? 0 : soft_min <= budget ? E + 16 : E;
+        const int min_base = no_min ? 0 : soft_min <= budget ? E + 16 : E;
 
         pools.resize(grps.size());
         std::vector<int> pmin(grps.size()), pmax(grps.size());
@@ -1122,6 +1231,19 @@ struct ExpertCache {
             pmax[p] = pools[p].n_layers * E;
             pmin[p] = std::min(min_base, pmax[p]);
         }
+#ifdef MAYA_USE_SYCL
+        // (Intel, opt-in: IK2_TIER_POOL_MIN "a:b" - the least tier slots of each slot size, the smallest size first.
+        //  The tier's order is whole layers by their visits a byte, so Mini's 4 layers of experts twice the others'
+        //  get no slot and live on the staging alone.  "0:32" on a 12 GB card - a token's picks of those layers, for
+        //  60 of the small slots: decode +2% after a short prompt, +1% after 2 K, the same after 8 K tokens, the
+        //  same tokens, but the prompt 0.3% slower at 2 K and 8 K, so it is no default; 64 the same, 128 worse.)
+        if (const char* pe = getenv("IK2_TIER_POOL_MIN"))
+            for (size_t p = 0; p < grps.size() && pe && *pe; ++p) {
+                pmin[p] = std::clamp(std::atoi(pe), 0, pmax[p]);
+                pe = std::strchr(pe, ':');
+                if (pe) ++pe;
+            }
+#endif
         auto used_for = [&](double spl) {
             size_t u = 0;
             for (size_t p = 0; p < pools.size(); ++p) {
@@ -1188,7 +1310,28 @@ struct ExpertCache {
             P.prob_cap = std::max(1, P.n_slots / 5);
             P.n_active = P.n_slots;
             if (!alloc) continue;
+            P.first = P.n_slots;
+#ifdef MAYA_USE_SYCL
+            // (Intel: a pool the driver refuses in one allocation, larger than the most it gives in one - an Arc
+            //  A-series card on native Linux gives 4 GiB, a 16 GB card's first pool is ~8 GiB - in pieces of whole
+            //  slots below that; a slot's address is its piece's, the kernels read the same bytes)
+            const size_t pb = (size_t) P.n_slots * P.slot_bytes, cap = maya::sycl_compat::max_alloc();
+            uint8_t* whole = nullptr;
+            if (pb <= cap || cudaMalloc(&whole, pb) == cudaSuccess) {
+                P.data = whole ? whole : dalloc<uint8_t>(pb);
+            } else {
+                P.per = (int) (cap / P.slot_bytes);
+                if (P.per < 1) die("an expert's slot is larger than this GPU's largest allocation");
+                P.first = P.n_slots % P.per;
+                for (int s = P.first; s < P.n_slots; s += P.per) P.more.push_back(dalloc<uint8_t>((size_t) P.per * P.slot_bytes));
+                if (P.first) P.data = dalloc<uint8_t>((size_t) P.first * P.slot_bytes);
+                std::printf("VRAM tier: pool %zu (%.2f GiB) in %zu allocations of at most %.2f GiB (the most this GPU "
+                            "gives in one)\n", p, pb / 1073741824.0, P.more.size() + (P.first ? 1 : 0),
+                            (double) P.per * P.slot_bytes / 1073741824.0);
+            }
+#else
             P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
+#endif
             P.owner.assign(P.n_slots, -1);
             P.used.assign(P.n_slots, 0);
             P.sseq.assign(P.n_slots, 0);
@@ -1228,7 +1371,7 @@ struct ExpertCache {
             P.used[s] = t;
             if (P.freq[s] < kMaxFreq) ++P.freq[s];
             last_handle = (p << 20) | s;
-            return P.data + (size_t) s * P.slot_bytes;
+            return P.at(s);
         }
         ++misses;
         if (missed) *missed = true;
@@ -1247,7 +1390,7 @@ struct ExpertCache {
         push_back(P, is_ghost ? 2 : 1, best);
         loc[idx] = best;
         last_handle = (p << 20) | best;
-        uint8_t* dst = P.data + (size_t) best * P.slot_bytes;
+        uint8_t* dst = P.at(best);
         if (copy) copy_in(Ly, e, dst, st);
         return dst;
     }
@@ -1275,7 +1418,7 @@ struct ExpertCache {
     // flight on those slots (the caller synchronizes first).
     uint8_t* lend(int p, int k) {
         Pool& P = pools[p];
-        if (k <= 0 || k > P.n_active) return nullptr;
+        if (k <= 0 || k > P.lend_room()) return nullptr;   // (one block: within one allocation of the pool)
         const int s0 = P.n_active - k;
         for (int s = s0; s < P.n_active; ++s) {
             unlink(P, s);
@@ -1284,7 +1427,7 @@ struct ExpertCache {
         }
         P.n_active = s0;
         rebuild_free(P);
-        return P.data + (size_t) s0 * P.slot_bytes;
+        return P.at(s0);
     }
     void give_back(int p) {
         Pool& P = pools[p];
@@ -1429,6 +1572,16 @@ cudaError_t mem_info(size_t* fr, size_t* tot) {
     }
     return e;
 }
+// IK2_MEM_LOG (Intel, tests): the VRAM left free at a step of the load
+void mem_log(const char* what) {
+#ifdef MAYA_USE_SYCL
+    size_t f = 0, t = 0;
+    if (getenv("IK2_MEM_LOG") && mem_info(&f, &t) == cudaSuccess)
+        std::printf("mem: %s: %.3f GiB free\n", what, f / 1073741824.0);
+#else
+    (void) what;
+#endif
+}
 // IK2_STATS=1: per request, how many tokens the prefill's experts each ran ([0] 1, [1] 2, [2] 3-7, [3] 8+)
 uint64_t g_cnt_hist[4] = {0, 0, 0, 0};
 // IK2_STATS: a request's experts by where they came from: used and already cached / used and prefetched for this
@@ -1532,8 +1685,12 @@ void drafter_set_f_rnn(ik2::draft::Drafter* d, const float* taps, int ld, int ro
     g_drem.cp_valid = true;
 }
 void drafter_propose(ik2::draft::Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows,
-                     int n_vocab, int* out, int proposals = ik2::draft::kBlock - 1, const ik2::draft::Noise* noise = nullptr) {
-    if (g_drem.dev < 0) return ik2::draft::propose(d, anchor, anchor_h, P, lm_f16, n_rows, n_vocab, out, proposals, noise);
+                     int n_vocab, int* out, int proposals = ik2::draft::kBlock - 1, const ik2::draft::Noise* noise = nullptr,
+                     float* conf = nullptr) {
+    if (g_drem.dev < 0)
+        return ik2::draft::propose(d, anchor, anchor_h, P, lm_f16, n_rows, n_vocab, out, proposals, noise, conf);
+    if (conf)
+        for (int j = 0; j < proposals; ++j) conf[j] = -1.0f;   // (a drafter on another GPU: none)
     if (pf1_peer()) {
         if (g_drem.cp_valid) CU(cudaStreamWaitEvent(g_s, g_drem.ev_cp, 0));   // (the drafter has finished with the anchor before)
         CU(cudaMemcpyPeerAsync(g_drem.anchor, g_drem.dev, anchor_h, 0, (size_t) g_drem.C * sizeof(float), g_s));
@@ -1740,7 +1897,8 @@ __global__ void scatter_add_rows_kernel(const float* __restrict__ y, const int* 
 Mat mat_rows(const Mat& m, int r0, int n) {   // the rows [r0, r0 + n) of a matrix
     Mat p = m;
     p.N = n;
-    if (m.f16) p.f16 = m.f16 + (size_t) r0 * m.K;
+    if (m.nseg) p.seg_r0 = m.seg_r0 + r0;
+    else if (m.f16) p.f16 = m.f16 + (size_t) r0 * m.K;
     else if (m.q8) p.q8 = m.q8 + (size_t) r0 * m.K, p.q8d = m.q8d + (size_t) r0 * (m.K >> 5);
     else p.raw = m.raw + (size_t) r0 * (m.K / k::block_values(m.type)) * k::block_bytes(m.type);
     return p;
@@ -2327,6 +2485,106 @@ RdnaMoe& rdna_moe(int S, int E, int C, int F) {
 }
 #endif
 
+#ifdef MAYA_USE_SYCL
+// Intel GPUs, a prompt whose experts each take a few rows (a short prompt on the offload path): one launch for the
+// experts of a staging group instead of a decode and a product an expert - on an Arc a launch has a floor of its own
+// (about 0.1 - 0.2 ms), and a 286-token prompt paid it 11,000 times.  A TILE is one expert's weights and up to RJ of
+// its rows; a work-group is 256 rows of the weights of one tile; a thread owns one row of the weights, builds its
+// NVFP4 numbers from their codes (the FP16 values decode_f16 stores: a code's weight times the block's scale is
+// exact in FP16) and adds every row's terms one by one in the order of the inner index - the sums of the product
+// the expert had alone, bit for bit.  IK2_XE_TILES=0: an expert at a time as before (the default on
+// the oneMKL path); IK2_XE_TILES_AVG: the most rows an expert of the layer may have on average (48).
+struct XeTile {
+    const uint8_t* w;   // the expert's staged or resident bytes
+    int row0, n;        // its rows [row0, row0 + n) of the layer's grouped rows
+};
+__device__ __forceinline__ float xe_tile_scale(uint32_t x) {   // (an NVFP4 block's scale byte, as ue4m3)
+    const uint32_t e = (x >> 3) & 0xFu, m = x & 7u;
+    const float norm_f = __builtin_bit_cast(float, ((e + 119u) << 23) | (m << 20));
+    const float v = e == 0u ? (float) m * 0x1.0p-10f : norm_f;
+    return x == 0x7Fu ? 0.0f : v;
+}
+__device__ __forceinline__ float xe_tile_code(uint32_t c) {   // (a code's weight: 0 1 2 3 4 6 8 12, bit 3 the sign)
+    const uint32_t m = c & 7u;
+    const uint32_t b = m == 0u ? 0u : m == 1u ? 0x3F800000u : 0x3F800000u + (m << 22);
+    return __builtin_bit_cast(float, b | ((c & 8u) << 28));
+}
+// y [row][i] (ldy) = row i of a tile's weights (NR rows of KD NVFP4 numbers at w + w_off) . x [row][KD] (FP16)
+template <int RJ>
+__global__ void xe_tile_prod_kernel(const XeTile* __restrict__ tiles, size_t w_off, int NR, int KD,
+                                    const uint16_t* __restrict__ x, float* __restrict__ y, int ldy) {
+    const XeTile t = tiles[blockIdx.y];
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= NR) return;
+    const uint8_t* wr = t.w + w_off + (size_t) i * (size_t) (KD / 64) * 36;
+    const uint16_t* xr[RJ];
+    for (int j = 0; j < RJ; ++j) xr[j] = x + (size_t) (t.row0 + (j < t.n ? j : t.n - 1)) * KD;
+    float acc[RJ];
+    for (int j = 0; j < RJ; ++j) acc[j] = 0.0f;
+    for (int sb = 0; sb < KD / 16; ++sb) {
+        const uint8_t* b = wr + (size_t) (sb >> 2) * 36;
+        const int sub = sb & 3;
+        uint32_t sc;
+        uint64_t q;
+        __builtin_memcpy(&sc, b, 4);
+        __builtin_memcpy(&q, b + 4 + sub * 8, 8);
+        const float d = xe_tile_scale((sc >> (8 * sub)) & 0xFFu);
+        float w[16];
+        for (int v = 0; v < 8; ++v) {
+            w[v] = xe_tile_code((uint32_t) (q >> (8 * v)) & 15u) * d;
+            w[8 + v] = xe_tile_code((uint32_t) (q >> (8 * v + 4)) & 15u) * d;
+        }
+        for (int k4 = 0; k4 < 4; ++k4) {
+            float xv[RJ][4];
+            for (int j = 0; j < RJ; ++j) {
+                uint64_t u;
+                __builtin_memcpy(&u, xr[j] + sb * 16 + k4 * 4, 8);
+                for (int tt = 0; tt < 4; ++tt)
+                    xv[j][tt] = (float) __builtin_bit_cast(_Float16, (uint16_t) (u >> (16 * tt)));
+            }
+            for (int tt = 0; tt < 4; ++tt)
+                for (int j = 0; j < RJ; ++j) acc[j] += w[k4 * 4 + tt] * xv[j][tt];
+        }
+    }
+    for (int j = 0; j < RJ; ++j)
+        if (j < t.n) y[(size_t) (t.row0 + j) * ldy + i] = acc[j];
+}
+// out [T][C] = a token's picks' wtr[row] y[row] added one by one in row order (= expert order) from zero, a multiply
+// and an add each: scatter_add_rows_kernel's sums an expert after another, bit for bit
+__global__ void xe_rows_combine_kernel(const float* __restrict__ y, const int* __restrict__ inv,
+                                       const float* __restrict__ wtr, int K, int C, float* __restrict__ out) {
+    const int t = blockIdx.x;
+    int r[16];
+    const int kk = K < 16 ? K : 16;
+    for (int k = 0; k < kk; ++k) {
+        int v = inv[(size_t) t * K + k], j = k;
+        while (j > 0 && r[j - 1] > v) r[j] = r[j - 1], --j;
+        r[j] = v;
+    }
+    for (int i = threadIdx.x; i < C; i += blockDim.x) {
+        float a = 0.0f;
+        for (int k = 0; k < kk; ++k) a += wtr[r[k]] * y[(size_t) r[k] * C + i];
+        out[(size_t) t * C + i] = a;
+    }
+}
+struct XeMoe {
+    size_t cap = 0;
+    XeTile* dev = nullptr;
+    std::vector<XeTile> host[2];   // (by layer parity, as Work's gidx_h: read by a copy issued earlier)
+};
+XeMoe& xe_moe(size_t n) {
+    static XeMoe R;
+    if (n > R.cap) {
+        CU(cudaDeviceSynchronize());
+        if (R.dev) CU(cudaFree(R.dev));
+        R.cap = n;
+        CU(cudaMalloc((void**) &R.dev, n * sizeof(XeTile)));
+        R.host[0].resize(n), R.host[1].resize(n);
+    }
+    return R;
+}
+#endif
+
 // (two GPUs, IK2_PF_GPU1=1: a prompt's experts that GPU 0 lacks run on GPU 1 from its VRAM instead of streaming through
 //  host memory - defined with the two-GPU code below)
 bool pf1_pick(int l, const Config& c, const std::vector<int>& cnt, const ExpertCache& EC, int T, std::vector<char>& skip);
@@ -2408,7 +2666,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 const int s = XC.loc[(size_t) l * c.E + e];
                 if ((p1 && p1skip[e]) || (px && g_pfx_own[e] > 0)) continue;   // (GPU 1's / another GPU's)
                 const int ks = s < 0 && g_offs.keep ? g_offs.keep_loc[(size_t) l * c.E + e] : -1;
-                if (s >= 0) X.slot_ptrs[e] = P.data + (size_t) s * P.slot_bytes, X.hit_exps.push_back(e);
+                if (s >= 0) X.slot_ptrs[e] = P.at(s), X.hit_exps.push_back(e);
                 else if (ks >= 0) {   // (a kept staging slot: read in place, as the tier's)
                     const auto& sk = g_offs.stage[g_offs.pool[l]];
                     X.slot_ptrs[e] = sk.data + (size_t) ks * sk.sb, X.hit_exps.push_back(e);
@@ -2484,7 +2742,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             }
             uint16_t* rows16 = (uint16_t*) X.lg;                                      // [S][max(C, F)]: x, then h
             float* rows32 = (float*) (rows16 + (size_t) S * std::max(C, F));          // [S][C]: down's
-            gather_f16_16_kernel<<<S, 256, 0, g_s>>>(xin, X.gidx, S, C, rows16);
+            MAYA_LAUNCH(S, 256, g_s, gather_f16_16_kernel)(xin, X.gidx, S, C, rows16);
             for (int e : X.hit_exps)
                 gate_up(e, rows16 + (size_t) W.start[e] * C, W.cnt[e], X.gu32 + (size_t) W.start[e] * 2 * F);
             k::swiglu_cap_f32(X.gu32, S, F, X.sg, X.su, c.gate_cap, c.up_cap, rows16, g_s);
@@ -2503,14 +2761,14 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         auto run_exp = [&](int e) {
             const int cnt_e = W.cnt[e], st_e = W.start[e];
             if (g_prof) g_pf.lap(g_pf.experts);   // (the wait for the copy before it)
-            gather_f16_16_kernel<<<cnt_e, 256, 0, g_s>>>(xin, X.gidx + st_e, cnt_e, C, X.ex16);
+            MAYA_LAUNCH(cnt_e, 256, g_s, gather_f16_16_kernel)(xin, X.gidx + st_e, cnt_e, C, X.ex16);
             g_pf.lap(g_pf.ex[0]);
             gate_up(e, X.ex16, cnt_e, X.gu32);
             g_pf.lap(g_pf.ex[2]);
             k::swiglu_cap_f32(X.gu32, cnt_e, F, X.sg + st_e, X.su + st_e, c.gate_cap, c.up_cap, X.h16, g_s);
             down(e, X.h16, cnt_e, X.y32);
             g_pf.lap(g_pf.ex[4]);
-            scatter_add_rows_kernel<<<cnt_e, 256, 0, g_s>>>(X.y32, X.gidx + st_e, X.wtr + st_e, C, X.tmp, C);
+            MAYA_LAUNCH(cnt_e, 256, g_s, scatter_add_rows_kernel)(X.y32, X.gidx + st_e, X.wtr + st_e, C, X.tmp, C);
             g_pf.lap(g_pf.ex[5]);
         };
         if (g_off) {
@@ -2573,6 +2831,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 RdnaMoe& R = rdna_moe(S, c.E, C, F);
                 int* th = R.tiles_h[ps];
                 const int half = std::max(1, ring_n / 2);
+                int n32 = 0, n64 = 0;
+                for (int e = 0; e < c.E; ++e) n32 += (W.cnt[e] + 31) / 32, n64 += (W.cnt[e] + 63) / 64;
+                const int tr = k::experts_rdna_tile_rows(n32, n64);
                 std::vector<int> b_end;   // (batch b: the used experts [b_end[b-1], b_end[b]) of `used`)
                 std::vector<int> used;
                 for (int e = 0, m = 0; e < c.E; ++e) {
@@ -2589,7 +2850,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                             issue_ring();
                         }
                 };
-                gather_f16_16_kernel<<<S, 256, 0, g_s>>>(xin, X.gidx, S, C, R.x16);
+                MAYA_LAUNCH(S, 256, g_s, gather_f16_16_kernel)(xin, X.gidx, S, C, R.x16);
                 issue_batch(0);
                 int nt = 0;
                 for (size_t b = 0; b < b_end.size(); ++b) {
@@ -2602,8 +2863,8 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                         if (r >= 0 && cst != g_s) CU(cudaStreamWaitEvent(g_s, rc[r], 0));
                         R.eptr_h[ps][e] = X.slot_ptrs[e];
                         e_lo = std::min(e_lo, e), e_hi = std::max(e_hi, e);
-                        for (int m0 = 0; m0 < W.cnt[e]; m0 += 32, ++nt)
-                            th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(32, W.cnt[e] - m0),
+                        for (int m0 = 0; m0 < W.cnt[e]; m0 += tr, ++nt)
+                            th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(tr, W.cnt[e] - m0),
                             th[4 * nt + 3] = 0;
                     }
                     if (nt == nt0) continue;
@@ -2623,6 +2884,95 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 if (n_miss) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) ring_n * 4, g_s));   // (no decode copy left there)
                 X.pf_layers[l % Work::kPfRing] = -1;
                 return;
+            }
+#endif
+#ifdef MAYA_USE_SYCL
+            {
+                // (on the oneMKL path the matrix engines take these products faster: off there unless asked for)
+                static const int xe_tiles = getenv("IK2_XE_TILES") ? std::atoi(getenv("IK2_XE_TILES"))
+                                            : maya::sycl_compat::gemm_forms() != 8;
+                static const int xe_avg = getenv("IK2_XE_TILES_AVG") ? std::atoi(getenv("IK2_XE_TILES_AVG")) : 48;
+                int n_used = 0;
+                for (int e = 0; e < c.E; ++e) n_used += W.cnt[e] > 0;
+                if (xe_tiles && d < 0 && !p1 && !px && ring_n >= 2 && n_used && S <= n_used * xe_avg &&
+                    Ly.ty[0] == k::kNVFP4 && Ly.ty[1] == k::kNVFP4 && Ly.ty[2] == k::kNVFP4 && C % 64 == 0 &&
+                    F % 64 == 0 && c.K <= 16 && (size_t) S * (6 * (size_t) C + 2 * (size_t) F) <= X.lg_cap * 4 &&
+                    (size_t) S * 2 * F * 4 <= X.gu32_bytes) {
+                    // (a group = the used experts up to half the ring's misses, the next group's copies in flight
+                    //  while one runs; the rows live in lg - the attention's scratch, free until the next visit)
+                    uint16_t* x16 = (uint16_t*) X.lg;                 // [S][C]
+                    uint16_t* h16 = x16 + (size_t) S * C;             // [S][F]
+                    float* y32 = (float*) (h16 + (size_t) S * F);     // [S][C]
+                    XeMoe& R = xe_moe((size_t) S + c.E);
+                    XeTile* th = R.host[ps].data();
+                    const int half = std::max(1, ring_n / 2);
+                    std::vector<int> b_end, used;
+                    for (int e = 0, m = 0; e < c.E; ++e) {
+                        if (!W.cnt[e]) continue;
+                        if (!X.slot_ptrs[e] && m == half) b_end.push_back((int) used.size()), m = 0;
+                        used.push_back(e);
+                        if (!X.slot_ptrs[e]) ++m;
+                    }
+                    b_end.push_back((int) used.size());
+                    auto issue_batch = [&](int b) {
+                        for (int i = b ? b_end[b - 1] : 0; i < b_end[b]; ++i)
+                            if (!X.slot_ptrs[used[i]]) {
+                                while (X.miss_exps[issued] != used[i]) ++issued;   // (index order: the next miss)
+                                issue_ring();
+                            }
+                    };
+                    MAYA_LAUNCH(S, 256, g_s, gather_f16_16_kernel)(xin, X.gidx, S, C, x16);
+                    issue_batch(0);
+                    XC.t_up += now() - tu;
+                    int nt = 0;
+                    for (size_t b = 0; b < b_end.size(); ++b) {
+                        if (b + 1 < b_end.size()) issue_batch((int) b + 1);
+                        const int i0 = b ? b_end[b - 1] : 0, i1 = b_end[b], nt0 = nt;
+                        if (i0 == i1) continue;
+                        int seg[4];
+                        for (int cl = 0; cl < 3; ++cl) {   // (tiles of up to 4, 8 and 16 rows: a launch each)
+                            seg[cl] = nt;
+                            for (int i = i0; i < i1; ++i) {
+                                const int e = used[i];
+                                for (int m0 = 0; m0 < W.cnt[e]; m0 += 16) {
+                                    const int n = std::min(16, W.cnt[e] - m0);
+                                    if ((n <= 4 ? 0 : n <= 8 ? 1 : 2) != cl) continue;
+                                    th[nt].w = X.slot_ptrs[e], th[nt].row0 = W.start[e] + m0, th[nt].n = n, ++nt;
+                                }
+                            }
+                        }
+                        seg[3] = nt;
+                        for (int i = i0; i < i1; ++i) {
+                            const int r = X.miss_pos[used[i]];
+                            if (r >= 0 && cst != g_s) CU(cudaStreamWaitEvent(g_s, rc[r], 0));
+                        }
+                        CU(cudaMemcpyAsync(R.dev + nt0, th + nt0, (size_t) (nt - nt0) * sizeof(XeTile),
+                                           cudaMemcpyHostToDevice, g_s));
+                        const int r_lo = W.start[used[i0]], r_n = W.start[used[i1 - 1]] + W.cnt[used[i1 - 1]] - r_lo;
+                        auto prod = [&](size_t w_off, int NR, int KD, const uint16_t* xs, float* ys) {
+                            const int gx = (NR + 255) / 256;
+                            if (seg[1] > seg[0])
+                                MAYA_LAUNCH(dim3(gx, seg[1] - seg[0]), 256, g_s, xe_tile_prod_kernel<4>)(
+                                    R.dev + seg[0], w_off, NR, KD, xs, ys, NR);
+                            if (seg[2] > seg[1])
+                                MAYA_LAUNCH(dim3(gx, seg[2] - seg[1]), 256, g_s, xe_tile_prod_kernel<8>)(
+                                    R.dev + seg[1], w_off, NR, KD, xs, ys, NR);
+                            if (seg[3] > seg[2])
+                                MAYA_LAUNCH(dim3(gx, seg[3] - seg[2]), 256, g_s, xe_tile_prod_kernel<16>)(
+                                    R.dev + seg[2], w_off, NR, KD, xs, ys, NR);
+                        };
+                        prod(0, 2 * F, C, x16, X.gu32);
+                        k::swiglu_cap_f32(X.gu32 + (size_t) r_lo * 2 * F, r_n, F, X.sg + r_lo, X.su + r_lo, c.gate_cap,
+                                          c.up_cap, h16 + (size_t) r_lo * F, g_s);
+                        prod(Ly.eb[0] + Ly.eb[1], C, F, h16, y32);
+                        if (cst != g_s)
+                            for (int i = i0; i < i1; ++i)
+                                if (X.miss_pos[used[i]] >= 0) CU(cudaEventRecord(rf[X.miss_pos[used[i]]], g_s));
+                    }
+                    MAYA_LAUNCH(T, 256, g_s, xe_rows_combine_kernel)(y32, X.inv, X.wtr, c.K, C, X.tmp);
+                    if (n_miss) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) ring_n * 4, g_s));   // (no decode copy left there)
+                    return;
+                }
             }
 #endif
             while (issued < n_miss && issue()) {}
@@ -2664,15 +3014,18 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             RdnaMoe& R = rdna_moe(S, c.E, C, F);
             int* th = R.tiles_h[ps];
             int nt = 0;
+            int n32 = 0, n64 = 0;
+            for (int e = 0; e < c.E; ++e) n32 += (W.cnt[e] + 31) / 32, n64 += (W.cnt[e] + 63) / 64;
+            const int tr = k::experts_rdna_tile_rows(n32, n64);
             for (int e = 0; e < c.E; ++e) {
                 R.eptr_h[ps][e] = W.cnt[e] ? X.slot_ptrs[e] : nullptr;
-                for (int m0 = 0; m0 < W.cnt[e]; m0 += 32, ++nt)
-                    th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(32, W.cnt[e] - m0),
+                for (int m0 = 0; m0 < W.cnt[e]; m0 += tr, ++nt)
+                    th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(tr, W.cnt[e] - m0),
                     th[4 * nt + 3] = 0;
             }
             CU(cudaMemcpyAsync(R.tiles, th, (size_t) nt * 16, cudaMemcpyHostToDevice, g_s));
             CU(cudaMemcpyAsync(R.eptr, R.eptr_h[ps], (size_t) c.E * sizeof(void*), cudaMemcpyHostToDevice, g_s));
-            gather_f16_16_kernel<<<S, 256, 0, g_s>>>(xin, X.gidx, S, C, R.x16);
+            MAYA_LAUNCH(S, 256, g_s, gather_f16_16_kernel)(xin, X.gidx, S, C, R.x16);
             k::experts_rdna_gu(R.eptr, R.tiles, nt, Ly.ty[0], Ly.eb[0], R.x16, C, F, X.sg, X.su, c.gate_cap,
                                c.up_cap, R.h16, g_s);
             k::experts_rdna_down(R.eptr, R.tiles, nt, Ly.ty[2], Ly.eb[0] + Ly.eb[1], R.h16, C, F, R.y32, g_s);
@@ -2756,7 +3109,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                     CU(cudaStreamWaitEvent(g_s, X.miss_ev[miss_waited = X.miss_pos[e] / Work::kMissBatch], 0));
                 const int cnt_e = W.cnt[e], st_e = W.start[e];
                 const uint8_t* sl = X.slot_ptrs[e];
-                gather_f16_16_kernel<<<cnt_e, 256, 0, g_s>>>(xin, X.gidx + st_e, cnt_e, C, X.ex16);
+                MAYA_LAUNCH(cnt_e, 256, g_s, gather_f16_16_kernel)(xin, X.gidx + st_e, cnt_e, C, X.ex16);
                 if (Ly.ty[0] == Ly.ty[1]) {
                     k::decode_f16(Ly.ty[0], sl, (size_t) 2 * Fd * C, X.w16, g_s);
                 } else {
@@ -2785,7 +3138,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 const int cnt_e = W.cnt[e], st_e = W.start[e];
                 k::decode_f16(Ly.ty[2], X.slot_ptrs[e] + b0g + b1u, (size_t) Cd * F, X.w16, g_s);
                 gemm16(X.w16, Cd, F, X.tp_h + (size_t) st_e * F, cnt_e, X.y32, Cd);
-                scatter_add_rows_kernel<<<cnt_e, 256, 0, g_s>>>(X.y32, X.gidx + st_e, X.wtr + st_e, Cd,
+                MAYA_LAUNCH(cnt_e, 256, g_s, scatter_add_rows_kernel)(X.y32, X.gidx + st_e, X.wtr + st_e, Cd,
                                                                X.tmp + (size_t) d * Cd, C);
             }
         };
@@ -3056,10 +3409,19 @@ bool split_lane_asked() {
     return le && *le && std::string(le) != "0";
 #endif
 }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+// (Windows with an NVIDIA card, #1320: the split was made before the experts left in RAM were pinned - the load's
+//  IK2_SPLIT_EARLY block.  Mode A then, as with split_unpin_plan's layout: the split's GPUs were set up before the
+//  decode mode was chosen)
+bool g_split_early = false;
+#endif
 bool split_lane_ok() {   // (the split may decode in lane parity: asked, or left to the engine's choice)
 #ifdef MAYA_USE_HIP
     return false;
 #else
+#ifdef _WIN32
+    if (g_split_early) return false;
+#endif
     const char* le = getenv("IK2_LANE");
     return !(le && *le && std::string(le) == "0");
 #endif
@@ -3200,8 +3562,84 @@ struct Ahead {
     k::OffFetch* fl = nullptr;
     bool pend = false;            // GPU 0: a look-ahead for this visit is on its way (the plan waits ev_d)
     int nl = -1, par = 0;         // this visit's: the next visit's layer (-1: none), the visit's parity (atop)
+#ifdef MAYA_USE_SYCL
+    // (Intel: the look-ahead's copies issued by the host on a queue of their own - the card's copy engine runs them
+    //  beside the kernels, where a copy kernel on a second queue waits its turn behind them: B580, 128 MiB beside a
+    //  kernel 9.7 ms against 13.1.  The plan's list sits in memory the host reads; the host takes it once the plan
+    //  has run (ev_p), at the next visit, with that visit's attention and router already queued.)
+    bool host = false;
+    cudaStream_t cq = nullptr;    // the copies' queue
+    cudaEvent_t ev_p = nullptr;   // the look-ahead's plan done
+    size_t sb = 0;                // its slot size
+#endif
 };
 Ahead g_ahead;
+#ifdef MAYA_USE_SYCL
+// the look-ahead's copies of the visit before (its plan's list), on the copies' queue; ev_d: all of them done
+void ahead_host_copies() {
+    CU(cudaEventSynchronize(g_ahead.ev_p));
+    const k::OffFetch& fl = *g_ahead.fl;
+    for (int j = 0; j < fl.n; ++j)
+        CU(cudaMemcpyAsync(fl.dst[j], fl.src[j], g_ahead.sb, cudaMemcpyHostToDevice, g_ahead.cq));
+    CU(cudaEventRecord(g_ahead.ev_d, g_ahead.cq));
+}
+// Intel, a token's misses copied by the host (the default on Windows, one GPU, mode A; IK2_HFETCH=0: the copy kernel as
+// before).  The card's copy engine takes a host copy beside the kernels, where a copy kernel waits its turn, so after
+// a visit's plan its picks are split in two lists (k::off_fetch_split), the experts in VRAM already run at once, the
+// host reads the plan's list, issues the copies on a queue of their own and the fetched experts run when these are
+// in.  An expert's rows are its own (W.h16 / W.y32 by pick) and the experts' kernels skip a null pick, so every row
+// is the row the one launch gave and the sums after are the same: the same tokens.
+// The look-ahead with it (IK2_AHEAD=n, 4 when not set, 0 off): a second queue's kernels only run when the main queue
+// stands still, so the predictor and its plan go on the main queue, the host takes the look-ahead's list with the
+// visit's own and issues its copies behind them; the next visit's plan waits for them (g_ahead.ev_d) as before.
+struct HFetch {
+    bool on = false;
+    bool ahead = false;                              // the look-ahead in line (hfetch_setup)
+    cudaStream_t cq = nullptr;                       // the copies' queue
+    cudaEvent_t ev_p = nullptr, ev_c = nullptr;      // the plan's lists written; a visit's copies in
+    k::OffFetch* hl = nullptr;                       // the plan's list in host memory
+    const uint8_t** held = nullptr;                  // [K] the picks in VRAM already
+    const uint8_t** got = nullptr;                   // [K] the fetched picks
+};
+HFetch g_hf;
+bool hfetch_want() {
+    const char* e = getenv("IK2_HFETCH");
+#ifdef _WIN32
+    const bool on = !(e && !std::atoi(e));
+#else   // (Linux through WSL2: the host's wait a visit costs more there than the copies save - B580, decode -11%,
+        //  the same tokens: IK2_HFETCH=1 for it, off when not set)
+    const bool on = e && std::atoi(e);
+#endif
+    return on && g_off && !g_lane && !g_mpart.on && !g_two.want && !g_two.on && !g_offs.stage.empty();
+}
+void hfetch_experts(const Config& c, const Layer& Ly, const Work& W, const uint8_t* const* blob) {
+    k::experts_gate_up_swiglu(blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, c.C, c.F, W.sg, W.su, c.gate_cap,
+                              c.up_cap, W.h16, g_s);
+    k::experts_down(blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, c.C, c.F, W.y32, g_s);
+}
+// a visit after its plan (sb_ahead: the look-ahead's plan for the next visit is queued too, its slot size)
+void hfetch_visit(const Config& c, const Layer& Ly, const Work& W, size_t sb_ahead) {
+    k::off_fetch_split(W.blob, c.K, g_offs.fl, g_hf.held, g_hf.got, g_hf.hl, g_s);
+    CU(cudaEventRecord(g_hf.ev_p, g_s));
+    hfetch_experts(c, Ly, W, g_hf.held);
+    CU(cudaEventSynchronize(g_hf.ev_p));
+    const int n = g_hf.hl->n;
+    for (int j = 0; j < n; ++j)
+        CU(cudaMemcpyAsync(g_hf.hl->dst[j], g_hf.hl->src[j], Ly.slot_bytes, cudaMemcpyHostToDevice, g_hf.cq));
+    if (n > 0) {
+        CU(cudaEventRecord(g_hf.ev_c, g_hf.cq));
+        CU(cudaStreamWaitEvent(g_s, g_hf.ev_c, 0));
+        hfetch_experts(c, Ly, W, g_hf.got);
+    }
+    const int n_ahead = sb_ahead ? g_ahead.fl->n : 0;
+    for (int j = 0; j < n_ahead; ++j)
+        CU(cudaMemcpyAsync(g_ahead.fl->dst[j], g_ahead.fl->src[j], sb_ahead, cudaMemcpyHostToDevice, g_hf.cq));
+    if (n_ahead > 0) {
+        CU(cudaEventRecord(g_ahead.ev_d, g_hf.cq));
+        g_ahead.pend = true;
+    }
+}
+#endif
 // (the slots a look-ahead may mark in a pool: 2 cap + K <= st.n keeps both plans' clocks a free slot)
 int ahead_cap(const k::OffStage& st, int K) { return std::min({g_ahead.n, k::kOffMaxK, std::max(0, (st.n - K) / 2)}); }
 
@@ -3372,7 +3810,7 @@ void two_take(const Model& M, Work& W, int l, int p) {
     k::two_take_rows(W.blob, T.y_in, c.K, c.C, W.y32, g_s, held_by(c, l, W.route_d, p, true));
 }
 
-#if !defined(MAYA_USE_HIP)
+#if !defined(MAYA_GPU_PORTABLE)
 // (IK2_PEER_DIRECT_SIGNAL=1: the same visit, its hand-off through host memory both map, without a copy - k::mail_send,
 // mail_recv, mail_publish, two_take_rows_mail.  GPU 0 writes x and the logits into the ring's slot; GPU 1's stream,
 // woken by an event once they are, copies the bytes in, routes and runs its picks as above and writes their rows into
@@ -3433,7 +3871,7 @@ void two_take_mail(const Model& M, Work& W, int l, int p) {
 // (IK2_PEER_DIRECT_SIGNAL=1: a hand-off's wait that ran out of time is seen once the token's work is done - never an answer from
 // rows that are not there)
 void two_mail_check() {
-#if !defined(MAYA_USE_HIP)
+#if !defined(MAYA_GPU_PORTABLE)
     for (int p = 0; p < g_n_peer; ++p) {
         const TwoGpu& T = g_peer[p];
         if (!T.mail) continue;
@@ -3597,7 +4035,7 @@ void pf1_run(const Model& M, int l, int T, const uint16_t* xq16, const Work& W, 
         if (!skip[e]) continue;
         const int cnt_e = W.cnt[e], st_e = W.start[e];
         const uint8_t* sl = P.tab[l][e];
-        gather_f16_16_kernel<<<cnt_e, 256, 0, P.s>>>(P.x16, P.gidx + st_e, cnt_e, C, P.ex16);
+        MAYA_LAUNCH(cnt_e, 256, P.s, gather_f16_16_kernel)(P.x16, P.gidx + st_e, cnt_e, C, P.ex16);
         if (Ly.ty[0] == Ly.ty[1]) {
             k::decode_f16(Ly.ty[0], sl, (size_t) 2 * F * C, P.w16, P.s);
         } else {
@@ -3608,7 +4046,7 @@ void pf1_run(const Model& M, int l, int T, const uint16_t* xq16, const Work& W, 
         k::swiglu_cap_f32(P.gu32, cnt_e, F, P.sg + st_e, P.su + st_e, c.gate_cap, c.up_cap, P.h16, P.s);
         k::decode_f16(Ly.ty[2], sl + Ly.eb[0] + Ly.eb[1], (size_t) C * F, P.w16, P.s);
         gemm(P.w16, C, F, P.h16, cnt_e, P.y32);
-        scatter_add_rows_kernel<<<cnt_e, 256, 0, P.s>>>(P.y32, P.gidx + st_e, P.wtr + st_e, C, P.tmp, C);
+        MAYA_LAUNCH(cnt_e, 256, P.s, scatter_add_rows_kernel)(P.y32, P.gidx + st_e, P.wtr + st_e, C, P.tmp, C);
         ++P.n_exps;
     }
     ++P.n_run;
@@ -3753,7 +4191,7 @@ void pfx_gemm(PfxPeer& Q, const uint16_t* Wt, int N, int Kd, const uint16_t* Xm,
 
 // at load, before the split takes the other GPUs' room: each one's prompt scratch (a pass of cap tokens)
 void pfx_reserve(const Model& M, int cap) {
-#ifdef MAYA_USE_HIP
+#ifdef MAYA_GPU_PORTABLE
     (void) M, (void) cap;   // (AMD: one GPU - the split is not offered there)
 #else
     const char* v = getenv("IK2_PFX");
@@ -4079,7 +4517,7 @@ void pfx_exp(const Model& M, const Layer& Ly, int l, int e, int cnt_e, int st_e)
     const int r = held ? -1 : Q.slot[e];
     const uint8_t* sl = held ? Q.tab[l][e] : Q.stage + (size_t) r * Q.sb;
     if (r >= 0) CU(cudaStreamWaitEvent(Q.s, Q.st_full[r], 0));
-    gather_f16_16_kernel<<<cnt_e, 256, 0, Q.s>>>(Q.x16, Q.gidx + st_e, cnt_e, C, Q.ex16);
+    MAYA_LAUNCH(cnt_e, 256, Q.s, gather_f16_16_kernel)(Q.x16, Q.gidx + st_e, cnt_e, C, Q.ex16);
     if (Ly.ty[0] == Ly.ty[1]) {
         k::decode_f16(Ly.ty[0], sl, (size_t) 2 * F * C, Q.w16, Q.s);
     } else {
@@ -4113,7 +4551,7 @@ void pfx_take(Work& X, int e, int cnt_e, int st_e, int C) {
     CU(cudaMemcpyAsync(dst, P.hy + (size_t) st_e * C, nb, cudaMemcpyHostToDevice, P.rx));
     CU(cudaEventRecord(P.ev_r[e], P.rx));
     CU(cudaStreamWaitEvent(g_s, P.ev_r[e], 0));
-    scatter_add_rows_kernel<<<cnt_e, 256, 0, g_s>>>(dst, X.gidx + st_e, X.wtr + st_e, C, X.tmp, C);
+    MAYA_LAUNCH(cnt_e, 256, g_s, scatter_add_rows_kernel)(dst, X.gidx + st_e, X.wtr + st_e, C, X.tmp, C);
     P.rr.done(g_s);
     P.rx_bytes += nb;
 }
@@ -4396,7 +4834,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + c.K);
         // (NVFP4 experts go through the tensor cores, their input as two FP16 limbs the router's launch writes)
-#ifdef MAYA_USE_HIP   // (AMD: the scalar kernels read the blocks faster than the mma's layouts on the shuffles)
+#ifdef MAYA_GPU_PORTABLE   // (AMD: the scalar kernels read the blocks faster than the mma's layouts on the shuffles)
         static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 0;
 #else
         static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
@@ -4404,7 +4842,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         const bool exp_tc = exp_mma && !g_lane && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
         if (g_two.on)   // (two GPUs: GPU 1's picks there, beside GPU 0's - through the ring when IK2_PEER_DIRECT_SIGNAL=1)
             for (int p = 0; p < g_n_peer; ++p) {   // (more: each further GPU's picks there too)
-#if !defined(MAYA_USE_HIP)   // (the ring is NVIDIA's: g_two.mail stays false in a HIP build)
+#if !defined(MAYA_GPU_PORTABLE)   // (the ring is NVIDIA's: g_two.mail stays false in a HIP build)
                 if (g_peer[p].mail) two_send_mail(M, l, W, exp_tc, g_peer[p]);
                 else
 #endif
@@ -4413,6 +4851,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         k::route_token(W.rlog, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0],
                        Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, W.xq, C,
                        exp_tc ? (uint16_t*) W.gu32 : nullptr);
+#ifdef MAYA_USE_SYCL
+        bool xp_done = false;   // (IK2_HFETCH: the visit's experts queued with its copies)
+#endif
         if (g_off) {   // (the offload path: the picks the tier does not hold copied into staging, their slots filled)
             const auto& st = g_offs.stage[g_offs.pool[l]];
             if (g_lane) {   // (lane parity: every expert in ik2_exact.h's sums, the CPU lane beside the fetch)
@@ -4426,7 +4867,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 k::off_lane_wait(g_offs.ls, g_offs.done_d, C, W.y32, g_s);
                 if (g_two.on)   // (lane parity on the split: the other GPUs' rows, their exact sums)
                     for (int p = 0; p < g_n_peer; ++p) {
-#if !defined(MAYA_USE_HIP)
+#if !defined(MAYA_GPU_PORTABLE)
                         if (g_peer[p].mail) two_take_mail(M, W, l, p);
                         else
 #endif
@@ -4465,11 +4906,33 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 continue;
             }
             if (g_ahead.pend) {
+#ifdef MAYA_USE_SYCL
+                if (g_ahead.host && !g_hf.ahead) ahead_host_copies();
+#endif
                 CU(cudaStreamWaitEvent(g_s, g_ahead.ev_d, 0));
                 g_ahead.pend = false;
             }
             k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
                               g_offs.heat, g_s);
+#ifdef MAYA_USE_SYCL
+            if (g_hf.on) {
+                size_t sb_ahead = 0;
+                if (g_hf.ahead && g_ahead.nl >= 0) {   // (the look-ahead's plan in line: one list more for the host)
+                    const Layer& Ln = M.L[g_ahead.nl];
+                    const k::OffStage& sn = g_offs.stage[g_offs.pool[g_ahead.nl]];
+                    const int cap = ahead_cap(sn, c.K);
+                    if (cap > 0) {
+                        k::off_ahead_plan(Ln.tab_tok ? Ln.tab_tok : Ln.tab_blob, nullptr, g_ahead.top, g_ahead.n,
+                                          g_ahead.nl * c.E, g_offs.host[g_ahead.nl], g_offs.tab ? 0 : Ln.slot_bytes, sn,
+                                          g_ahead.fl, g_offs.cnt, cap, g_s);
+                        sb_ahead = Ln.slot_bytes;
+                    }
+                    g_ahead.nl = -1;
+                }
+                hfetch_visit(c, Ly, W, sb_ahead);
+                xp_done = true;
+            } else
+#endif
             k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
             if (g_ahead.nl >= 0) {   // (the look-ahead: GPU 0's share of the next visit's likely misses, after its copies)
                 const int nl = g_ahead.nl;
@@ -4482,12 +4945,25 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                     k::off_ahead_plan(Ln.tab_tok ? Ln.tab_tok : Ln.tab_blob, nullptr, g_ahead.top, g_ahead.n, nl * c.E,
                                       g_offs.host[nl], g_offs.tab ? 0 : Ln.slot_bytes, sn, g_ahead.fl, g_offs.cnt, cap,
                                       g_ahead.s);
+#ifdef MAYA_USE_SYCL
+                    if (g_ahead.host) {
+                        CU(cudaEventRecord(g_ahead.ev_p, g_ahead.s));
+                        g_ahead.sb = Ln.slot_bytes;
+                    } else {
+#endif
                     k::off_fetch_copy(g_ahead.fl, Ln.slot_bytes, g_offs.blocks, g_ahead.s);
                     CU(cudaEventRecord(g_ahead.ev_d, g_ahead.s));
+#ifdef MAYA_USE_SYCL
+                    }
+#endif
                     g_ahead.pend = true;
                 }
             }
         }
+#ifdef MAYA_USE_SYCL
+        if (xp_done) {
+        } else
+#endif
         if (exp_tc) {
             k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
                                           c.gate_cap, c.up_cap, W.h16, g_s);
@@ -4499,7 +4975,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         }
         if (g_two.on)
             for (int p = 0; p < g_n_peer; ++p) {
-#if !defined(MAYA_USE_HIP)
+#if !defined(MAYA_GPU_PORTABLE)
                 if (g_peer[p].mail) two_take_mail(M, W, l, p);
                 else
 #endif
@@ -4617,7 +5093,7 @@ void off_tables(Model& M) {
         const auto& P = EC.pools[EC.layer_pool[l]];
         for (int e = 0; e < c.E; ++e) {
             const int s = EC.loc[(size_t) l * c.E + e];
-            tab[(size_t) l * c.E + e] = s >= 0 && s < P.n_active ? P.data + (size_t) s * P.slot_bytes
+            tab[(size_t) l * c.E + e] = s >= 0 && s < P.n_active ? P.at(s)
                                         : g_two.on && g_held[(size_t) l * c.E + e] ? (const uint8_t*) k::kHeldElsewhere
                                                                                       : nullptr;
             if (!tab[(size_t) l * c.E + e] && g_lend.on)   // (never on two GPUs: lend_init)
@@ -4775,7 +5251,7 @@ size_t two_room(int cls0, bool whole_gib, size_t* free_out) {
 // after all is read and pinned after it (split_pin_rest).  The number marked (g_split_unpin).
 int g_split_unpin = 0;
 int split_unpin_plan(Model& M, const std::vector<double>& value) {
-#if defined(_WIN32) || defined(MAYA_USE_HIP)
+#if defined(_WIN32) || defined(MAYA_GPU_PORTABLE)
     (void) M, (void) value;
     return 0;
 #else
@@ -4916,7 +5392,7 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
                       hs && std::atoi(hs), hp && std::atoi(hp), yb, yb, "IK2_HOST_STAGE", err))
         die(err);
     CU(cudaSetDevice(0));
-#ifndef MAYA_USE_HIP
+#ifndef MAYA_GPU_PORTABLE
     // (IK2_PEER_DIRECT_SIGNAL=1: the ring in host memory both cards map, its words at 0 - two_send_mail)
     if (const char* m = getenv("IK2_PEER_DIRECT_SIGNAL"); m && std::atoi(m)) {
         T.ml = k::mail_layout(C, c.E, K, kTwoWin);
@@ -4967,7 +5443,7 @@ bool part_setup(const Model& M, const std::vector<char>& tier, const std::vector
         return false;
     for (int p = 0; p < g_n_peer; ++p)   // (the parts' hand-offs: plain peer copies)
         if (g_peer[p].mail || g_peer[p].stage.empty() || !g_peer[p].link.all_peer) return false;
-#ifdef MAYA_USE_HIP
+#ifdef MAYA_GPU_PORTABLE
     const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 0;
 #else
     const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
@@ -5298,6 +5774,9 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
 // the look-ahead's streams, events and buffers (at load, after the split): GPU 0's, and each peer's that fetches
 void ahead_setup(const Model& M) {
     const char* e = getenv("IK2_AHEAD");
+#ifdef MAYA_USE_SYCL
+    if (!e && hfetch_want()) e = "4";   // (with the host's copies: measured, B580 - 2 and 4 the same, 8 slower)
+#endif
     const int n = e ? std::atoi(e) : 0;
     if (!g_off || g_lane || n <= 0 || g_offs.stage.empty()) return;
     // (IK2_PART: the same predictor, each GPU's parts copied on its part stream after its own - part_ahead)
@@ -5308,6 +5787,18 @@ void ahead_setup(const Model& M) {
     g_ahead.rlog = dalloc<float>((size_t) M.c.E);
     g_ahead.top = dalloc<int>(16);
     g_ahead.w = dalloc<float>(16);
+#ifdef MAYA_USE_SYCL
+    {   // (IK2_AHEAD_HOST=0: the copies by a kernel on the side stream, as on the other GPUs)
+        const char* he = getenv("IK2_AHEAD_HOST");
+        g_ahead.host = !(he && !std::atoi(he)) && !g_mpart.on;
+    }
+    if (g_ahead.host) {
+        CU(cudaHostAlloc(&g_ahead.fl, sizeof(k::OffFetch), cudaHostAllocDefault));
+        g_ahead.fl->n = 0;
+        CU(cudaStreamCreateWithFlags(&g_ahead.cq, cudaStreamNonBlocking));
+        CU(cudaEventCreateWithFlags(&g_ahead.ev_p, cudaEventDisableTiming));
+    } else
+#endif
     g_ahead.fl = dalloc<k::OffFetch>(1);
     int n_peer = 0;
     for (int p = 0; g_pfetch && p < g_n_peer; ++p) {
@@ -5328,6 +5819,25 @@ void ahead_setup(const Model& M) {
                 ahead_cap(g_offs.stage[0], M.c.K));
     std::fflush(stdout);
 }
+#ifdef MAYA_USE_SYCL
+// the host's copies of a token's misses (at load, after the split and the look-ahead's setup)
+void hfetch_setup(const Model& M) {
+    if (!hfetch_want()) return;
+    CU(cudaStreamCreateWithFlags(&g_hf.cq, cudaStreamNonBlocking));
+    CU(cudaEventCreateWithFlags(&g_hf.ev_p, cudaEventDisableTiming));
+    CU(cudaEventCreateWithFlags(&g_hf.ev_c, cudaEventDisableTiming));
+    CU(cudaHostAlloc(&g_hf.hl, sizeof(k::OffFetch), cudaHostAllocDefault));
+    g_hf.hl->n = 0;
+    g_hf.held = dalloc<const uint8_t*>(k::kOffMaxK);
+    g_hf.got = dalloc<const uint8_t*>(k::kOffMaxK);
+    g_hf.on = true;
+    g_hf.ahead = g_ahead.on && g_ahead.host;
+    if (g_hf.ahead) g_ahead.s = g_s;   // (the predictor on the main queue)
+    std::printf("a token's misses: copied by the host beside the experts in VRAM%s (IK2_HFETCH=0: by a kernel)\n",
+                g_hf.ahead ? ", the look-ahead's with them" : "");
+    std::fflush(stdout);
+}
+#endif
 
 // (at load, after the tier: the buffers that can lend - every full visit's K and V in VRAM, no KV streaming)
 void lend_init(Model& M) {
@@ -5447,6 +5957,9 @@ void lend_grow(Model& M, int end) {
     }
     std::vector<int> cand;
     for (int key = 0; key < c.n_layer * c.E; ++key)
+#ifdef MAYA_USE_SYCL
+        if (!(g_wl.on && g_wl.placed[key]))   // (in a work buffer's rows already)
+#endif
         if (EC.loc[key] < 0 && !g_lend.placed[key] && !(g_offs.keep && g_offs.keep_loc[(size_t) key] >= 0))
             cand.push_back(key);   // (not the recent experts' kept ones: in VRAM as the prompt left them)
     if (g_tier_rank.size() == (size_t) c.n_layer * c.E)   // (the tier's whole-layer order: the next in it first)
@@ -5543,7 +6056,9 @@ void wl_init(Model& M) {
     if (we && *we && !std::atoi(we) && !hr) return;
     if (!g_off || g_two.want || dual() || g_kv_streaming || g_par > 1 || g_off_draft || g_off_measure) return;
     bool lend = we && std::atoi(we) > 0;
-#if !defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_SYCL)
+    if (!(we && *we)) lend = true;   // (Intel: on by itself, both decode modes)
+#elif !defined(MAYA_USE_HIP)
     // (NVIDIA, Linux and Windows, the bus-fetch decode mode: on by itself - measured on Linux +8 to +10% decode
     //  there, the prompts as they were; lane parity measured within its noise, so there and on AMD by IK2_WLEND=1.
     //  Windows: compiled, never run on a PC of ours - it pins and allocates nothing of its own, the lent experts
@@ -5706,12 +6221,20 @@ void hr_check(Model& M, bool first) {
         return;
     }
     if (++g_wl.hr_quiet < kHrQuiet) return;
-    const size_t bytes = (fr - g_wl.hr_floor) & ~(((size_t) 2 << 20) - 1);
+    size_t bytes = (fr - g_wl.hr_floor) & ~(((size_t) 2 << 20) - 1);
     void* p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) {
         cudaGetLastError();
-        g_wl.hr_quiet = 0;
-        return;
+        p = nullptr;
+#ifdef MAYA_USE_SYCL   // (Intel: more than the GPU gives in one allocation - then as much as it gives in one)
+        const size_t cap = maya::sycl_compat::max_alloc() & ~(((size_t) 2 << 20) - 1);
+        if (bytes > cap && cap >= 8 * sb_max && cudaMalloc(&p, cap) == cudaSuccess) bytes = cap;
+        else p = nullptr;
+#endif
+        if (!p) {
+            g_wl.hr_quiet = 0;
+            return;
+        }
     }
     WorkLendRegion r;
     r.p = (uint8_t*) p, r.bytes = bytes, r.keep = 0, r.top = bytes, r.name = "headroom", r.own = true;
@@ -5939,6 +6462,409 @@ double lane_time_experts(int l, const int* ex, int n, const float* x, int reps) 
     th.join();
     return t;
 }
+// ---- the lane's size chosen in real decode (IK2_LANE_TUNE=0: the load's timing alone, as before).
+// The load's timing (single calls on an idle lane) cannot rank the sizes: what a size is worth shows only while the
+// GPU, its driver's threads and the thread that waits for it share the CPUs with the lane.  So a lane of the engine's
+// own size is made at its largest - every logical CPU of the process but one, left to the waiting thread - with the
+// workers past the size in use asleep, and a trial measures the candidate sizes on the answers' own tokens.  The
+// tokens are computed as always: a lane's size changes who computes a row, never the row.
+//
+// The trial.  A token's time is the time between two decoded tokens' starts with nothing between them: a prompt
+// read, a new request or a window of drafted tokens ends the run of measured tokens, and the first tokens after one
+// (and the first after a change of size) are not measured.  A size is tried kLtTok tokens at a time (a block: the
+// mean of its tokens, a token counted at 3x the block's median at most); a round tries every size once, in turns up
+// and down, so a drift meets every size alike; the sizes are compared by their differences round by round.  A size
+// kLtFar behind in the first rounds (best block against best block, from the second round), or behind the best by
+// more than kLtCap with 2.5 standard errors and more to spare, leaves the trial (its tokens are slow ones); the
+// first round also stops climbing at a size kLtCut times slower than a smaller one in two blocks running, in a
+// round no other program worked in (a many-core PC's sizes past its cores).  The first trial starts kLtWarm decoded tokens into the process: its first are slow.  The trial ends when every size left is either as good as
+// the best within kLtTol for sure or measured to kLtRes, or after kLtMaxR rounds; it runs over as many answers as
+// that takes - the sizes still in it are within a few percent of each other, so it costs next to nothing by then.
+// Kept: the SMALLEST size not behind the best by more than twice its own measured noise (kLtTol at least, kLtCap
+// at most) - sizes that cannot be told apart leave the most CPUs to other programs; and every logical CPU but one,
+// the size that falls first when anything else runs, only when it beats every other size by kLtTop and the noise.  Written beside the calibration under the key +
+// "|size|h<the share of the experts in host memory>" with the rounds and the noise it rests on; later starts read
+// it back and skip the trial.
+//
+// A look again: every kLtCheck decoded tokens (twice as far apart each time it agrees) the size kept is tried
+// against its two neighbours the same way; it changes, and the kept line with it, only when another size beats it
+// by more than the noise and kLtCap.
+//
+// Other programs.  Their CPU use is read every quarter second (the system's CPU time less this process's) and
+// averaged over a window: a trial waits - one line says so - while they use kLtBusy CPUs or more over 2 s, goes on
+// (a line again) once they are under kLtQuiet over 3 s, and a round they took a CPU of is measured again; the
+// rounds before stay.  Outside a trial the lane gives back the CPUs they need beyond the free ones (by the last
+// half second: at once), half of its size at most and never under a thread a core but one, and takes them again
+// when 1.5 s were quiet.  A process kept to
+// part of the CPUs (taskset, a container, an affinity mask) counts its share of the others' work: where they run
+// is not known.  A PC that is never quiet for kLtWaitMax decoded tokens is measured as it is.
+constexpr int kLtTok = 6, kLtAfterBreak = 2, kLtWarm = 32, kLtMinR = 4, kLtMaxR = 40, kLtCheckR = 16;
+constexpr double kLtCut = 1.4, kLtFar = 1.08, kLtCap = 0.015, kLtTol = 0.0075, kLtRes = 0.004, kLtTop = 0.02;
+constexpr double kLtBusy = 1.25, kLtQuiet = 0.75, kLtRound = 1.0;
+constexpr long long kLtCheck = 2000, kLtCheckWeak = 300;
+constexpr int kLtWaitMax = 1500;
+struct LaneTune {
+    bool on = false;
+    int pick = 0, maxn = 0, active = 0, logi = 0, phys = 0, load_pick = 0;   // (sizes: lane threads)
+    std::vector<int> ladder;                // the sizes a trial may try on this PC, ascending
+    std::vector<int> cand;                  // a trial's sizes still in it, ascending (empty: no trial)
+    std::vector<std::vector<double>> val;   // each one's block value by round, seconds a token
+    std::vector<std::pair<int, double>> out;   // the sizes that left: size, seconds a token
+    std::vector<double> rv, smp;            // this round's values; this block's token times
+    int pos = -1, settle = 0, tokens = 0, max_rounds = 0, dirty = 0, waited = 0;
+    bool beside = false;                    // (a PC that is never quiet: the trial run beside the other programs)
+    bool check = false, waiting = false, said = false, twice = false;
+    double r_all = 0, r_self = 0, r_at = 0;   // the round's start: the CPU times
+    double t_last = 0;                      // the last decoded token's start (0: none to measure from)
+    unsigned long long e_last = 0;
+    long long n_dec = 0, next_check = 0, check0 = kLtCheck, gap = kLtCheck;   // (decoded tokens; the looks again)
+    std::string path, key;
+    double s_all = 0, s_self = 0, s_at = 0, share = 1.0;   // the other programs' CPUs: the last look
+    double ring_w[16] = {}, ring_o[16] = {};
+    int ring_n = 0, ring_i = 0;
+    bool known = false, reduced = false;
+    FILE* log = nullptr;                    // IK2_LANE_TUNE_LOG=file: every token's size, ms, lane experts, state
+};
+LaneTune g_lt;
+bool g_lane_wait = [] {   // IK2_LANE_WAIT=0: the driver's own wait at a token's end in lane parity too
+    const char* e = getenv("IK2_LANE_WAIT");
+    return !(e && !std::atoi(e));
+}();
+void lane_tune_size(int n) {
+    n = std::max(1, std::min(n, g_lt.maxn));
+    if (n != g_lt.active) g_offs.lane->set_active(n), g_lt.active = n;
+}
+// (a run of measured tokens ends here: a prompt read, a new request, a drafted window)
+void lane_tune_break() { g_lt.t_last = 0; }
+// (the CPU time used on this process's CPUs: all programs' and its own - exact under an affinity mask where the
+//  system tells each CPU's, else the whole PC's with the others' part scaled by the process's share of the CPUs)
+bool lane_tune_cpu(double& all_us, double& self_us) {
+    bool exact = false;
+    return ik2::lane::cpu_times_own(all_us, self_us, exact);
+}
+// the other programs' CPUs over the last `sec` seconds (-1: not known, or not looked at for that long yet)
+double lane_tune_others(double sec) {
+    const LaneTune& T = g_lt;
+    double w = 0, ow = 0;
+    for (int k = 0; k < T.ring_n && w < sec; ++k) {
+        const int i = (T.ring_i - 1 - k + 32) % 16;
+        w += T.ring_w[i], ow += T.ring_o[i] * T.ring_w[i];
+    }
+    return w >= 0.75 * sec && w > 0 ? ow / w : -1.0;
+}
+void lane_tune_begin(bool check) {
+    LaneTune& T = g_lt;
+    T.cand.clear();
+    if (check) {   // (the size kept and the ladder's sizes on either side of it)
+        const auto it = std::lower_bound(T.ladder.begin(), T.ladder.end(), T.pick);
+        if (it != T.ladder.begin()) T.cand.push_back(*(it - 1));
+        T.cand.push_back(T.pick);
+        const auto up = it != T.ladder.end() && *it == T.pick ? it + 1 : it;
+        if (up != T.ladder.end()) T.cand.push_back(*up);
+    } else {
+        T.cand = T.ladder;
+    }
+    if (T.cand.size() < 2) T.cand.clear();
+    T.val.assign(T.cand.size(), {}), T.out.clear(), T.rv.clear(), T.smp.clear();
+    T.pos = -1, T.tokens = 0, T.dirty = 0, T.waited = 0, T.check = check, T.waiting = T.said = T.beside = false;
+    T.max_rounds = check ? kLtCheckR : kLtMaxR;
+}
+void lane_tune_setup(const std::string& cal_path, const std::string& key, int host_pct) {
+    g_lt = LaneTune{};
+    if (const char* e = getenv("IK2_LANE_TUNE"); e && !std::atoi(e)) return;
+    const int logi = ik2::lane::logical_cpus(), phys = (int) maya::kernels::cpu::physical_cores(false).size();
+    const int cur = g_offs.lane->threads();
+    const int maxn = std::max(cur, logi - 1);
+    if (maxn < 2) return;
+    LaneTune& T = g_lt;
+    T.path = cal_path, T.key = key + "|size|h" + std::to_string(host_pct);
+    k::LaneCost d{};
+    int kept = 0;
+    const bool have = lane_calib_read(cal_path, T.key, d, kept);
+    if (maxn != cur) g_offs.lane->set_threads(maxn - 1);
+    T.on = true, T.maxn = maxn, T.active = maxn, T.load_pick = cur, T.pick = have ? std::min(kept, maxn) : cur;
+    if (const char* e = getenv("IK2_LANE_TUNE"); e && std::atoll(e) > 1) T.check0 = T.gap = std::atoll(e);
+    lane_tune_size(T.pick);
+    for (int n : {cur, phys - 1, phys, (phys + logi) / 2, logi - 2, logi - 1})
+        if (n >= 1 && n <= maxn && std::find(T.ladder.begin(), T.ladder.end(), n) == T.ladder.end()) T.ladder.push_back(n);
+    std::sort(T.ladder.begin(), T.ladder.end());
+    bool exact = false;
+    T.known = ik2::lane::cpu_times_own(T.s_all, T.s_self, exact);
+    T.s_at = now();
+    T.logi = logi, T.phys = phys;
+    T.share = exact ? 1.0 : std::min(1.0, (double) logi / std::max(1u, std::thread::hardware_concurrency()));
+    if (!have) lane_tune_begin(false);
+    else T.next_check = d.fetch[0] >= kLtMinR ? T.check0 : std::min(T.check0, kLtCheckWeak);   // (a line without its rounds: looked at soon)
+    if (const char* e = getenv("IK2_LANE_TUNE_LOG"); e && *e) T.log = std::fopen(e, "a");
+}
+// a size's mean over the rounds, and its difference to size b round by round: the mean and its standard error
+double lane_tune_mean(const std::vector<double>& v) {
+    double s = 0;
+    for (double x : v) s += x;
+    return v.empty() ? 0.0 : s / (double) v.size();
+}
+void lane_tune_diff(int j, int b, double& md, double& se) {
+    const LaneTune& T = g_lt;
+    const auto &a = T.val[(size_t) j], &c = T.val[(size_t) b];
+    const size_t R = std::min(a.size(), c.size());
+    md = se = 0;
+    if (R == 0 || j == b) return;
+    for (size_t r = 0; r < R; ++r) md += a[r] - c[r];
+    md /= (double) R;
+    double ss = 0;
+    for (size_t r = 0; r < R; ++r) ss += (a[r] - c[r] - md) * (a[r] - c[r] - md);
+    se = R > 1 ? std::sqrt(ss / (double) (R - 1) / (double) R) : 1e30;
+}
+void lane_tune_drop(int j, double v) {   // (v: its seconds a token; < 0: never tried)
+    LaneTune& T = g_lt;
+    T.out.push_back({T.cand[(size_t) j], v});
+    T.cand.erase(T.cand.begin() + j), T.val.erase(T.val.begin() + j);
+    if (T.rv.size() > (size_t) j) T.rv.erase(T.rv.begin() + j);
+}
+void lane_tune_done() {
+    LaneTune& T = g_lt;
+    const int n = (int) T.cand.size(), R = (int) T.val[0].size();
+    std::vector<double> m(n), md(n), se(n);
+    int best = 0, inc = -1;
+    for (int j = 0; j < n; ++j) {
+        m[j] = lane_tune_mean(T.val[(size_t) j]);
+        if (m[j] < m[best]) best = j;
+        if (T.cand[(size_t) j] == T.pick) inc = j;
+    }
+    auto smallest = [&] {   // (the smallest size within its own noise of the best)
+        int j = 0;
+        while (j < n && j != best && md[j] > std::min(kLtCap, std::max(kLtTol, 2.0 * se[j] / m[best])) * m[best]) ++j;
+        if (j >= n) j = best;
+        if (n > 1 && T.cand[(size_t) j] >= T.logi - 1) {   // every logical CPU but one (so the best): only when it is
+            int second = -1;                               // the best beyond doubt - else the best of the others
+            for (int q = 0; q < n; ++q)
+                if (q != j && (second < 0 || m[q] < m[second])) second = q;
+            if (md[second] <= kLtTop * m[best] + 2.0 * std::min(se[second], m[best])) j = second;
+        }
+        return j;
+    };
+    for (int j = 0; j < n; ++j) lane_tune_diff(j, best, md[j], se[j]);
+    int take;
+    if (!T.check || inc < 0) take = smallest();
+    else take = inc != best && md[inc] > std::max(2.0 * se[inc], kLtCap * m[best]) ? smallest() : inc;
+    double noise = 0;
+    for (int j = 0; j < n; ++j) noise = std::max(noise, se[j] < 1e29 ? se[j] / m[best] : 0.0);
+    std::vector<std::pair<int, std::string>> all;
+    char b[64];
+    for (int j = 0; j < n; ++j) std::snprintf(b, sizeof b, "%d: %.2f", T.cand[(size_t) j], 1e3 * m[j]), all.push_back({T.cand[(size_t) j], b});
+    for (const auto& o : T.out) {
+        if (o.second < 0) std::snprintf(b, sizeof b, "%d: not tried", o.first);
+        else std::snprintf(b, sizeof b, "%d: %.1f (left)", o.first, 1e3 * o.second);
+        all.push_back({o.first, b});
+    }
+    std::sort(all.begin(), all.end());
+    std::string txt;
+    for (const auto& a : all) txt += (txt.empty() ? "" : ", ") + a.second;
+    const int was = T.pick, now_pick = T.cand[(size_t) take];
+    if (!T.check)
+        std::fprintf(stderr, "lane size: %d threads kept (the load's timing said %d) after %d rounds on %d of the answers' "
+                             "own tokens, noise %.1f%% - ms a token by size: %s\n", now_pick, T.load_pick, R, T.tokens,
+                     100 * noise, txt.c_str());
+    else
+        std::fprintf(stderr, "lane size: looked again after %lld tokens - %d threads %s (%d rounds, noise %.1f%%; ms a "
+                             "token by size: %s)\n", T.n_dec, now_pick, now_pick == was ? "stay" : "kept from now on", R,
+                     100 * noise, txt.c_str());
+    if ((!T.check || now_pick != was) && !T.path.empty() && T.path != "0")
+        if (std::ofstream out(T.path, std::ios::app); out)
+            out << T.key << ' ' << now_pick << ' ' << 1e3 * m[take] << ' ' << 1e3 * m[best] << ' ' << R << ' '
+                << 100 * noise << " 0 0 0\n";
+    T.gap = T.check && now_pick == was ? std::min(T.gap * 2, 16 * T.check0) : T.check0;
+    T.next_check = T.n_dec + T.gap;
+    T.pick = now_pick;
+    T.cand.clear(), T.pos = -1;
+    lane_tune_size(T.pick);
+}
+// a round kept: the sizes that leave, and whether the trial is over
+void lane_tune_round() {
+    LaneTune& T = g_lt;
+    for (size_t j = 0; j < T.cand.size(); ++j) T.val[j].push_back(T.rv[j]);
+    const int R = (int) T.val[0].size();
+    for (bool again = true; again && T.cand.size() > 1;) {
+        again = false;
+        const int n = (int) T.cand.size();
+        std::vector<double> m(n);
+        int best = 0;
+        for (int j = 0; j < n; ++j)
+            if ((m[j] = lane_tune_mean(T.val[(size_t) j])) < m[best]) best = j;
+        for (int j = n - 1; j >= 0 && !again; --j) {
+            // (a look again: the size kept leaves on evidence only)
+            if (j == best || (T.check && R < kLtMinR && T.cand[(size_t) j] == T.pick)) continue;
+            double md, se;
+            lane_tune_diff(j, best, md, se);
+            // (the first rounds: by each size's best block, so one slow block drops none; never after one round)
+            const auto low = [&](int q) { return *std::min_element(T.val[(size_t) q].begin(), T.val[(size_t) q].end()); };
+            // (looked at every round: the fewer the rounds, the more standard errors asked for)
+            if (R < kLtMinR ? R > 1 && low(j) > kLtFar * low(best) : md - (2.5 + 6.0 / R) * se > kLtCap * m[best])
+                lane_tune_drop(j, m[j]), again = true;
+        }
+    }
+    bool over = T.cand.size() == 1 || R >= T.max_rounds;
+    if (!over && R >= kLtMinR) {
+        const int n = (int) T.cand.size();
+        int best = 0;
+        for (int j = 1; j < n; ++j)
+            if (lane_tune_mean(T.val[(size_t) j]) < lane_tune_mean(T.val[(size_t) best])) best = j;
+        const double mb = lane_tune_mean(T.val[(size_t) best]);
+        over = true;
+        for (int j = 0; j < n && over; ++j) {
+            double md, se;
+            lane_tune_diff(j, best, md, se);
+            over = j == best || se <= kLtRes * mb || md + 2.0 * se <= kLtTol * mb;
+        }
+    }
+    if (over) lane_tune_done();
+}
+void lane_tune_round_begin(double t) {
+    LaneTune& T = g_lt;
+    const int R = (int) T.val[0].size(), n = (int) T.cand.size(), first = T.cand[(size_t) (R % 2 ? n - 1 : 0)];
+    T.pos = 0, T.settle = first != T.active, T.twice = false, T.smp.clear(), T.rv.assign(T.cand.size(), 0.0);
+    T.r_at = t;
+    if (T.known) lane_tune_cpu(T.r_all, T.r_self);
+    lane_tune_size(first);
+}
+// (other programs used kLtRound CPUs or more since the round's start)
+bool lane_tune_round_dirty(double t) {
+    const LaneTune& T = g_lt;
+    double a = 0, s = 0;
+    return !T.beside && T.known && lane_tune_cpu(a, s) && t > T.r_at &&
+           T.share * std::max(0.0, (a - T.r_all) - (s - T.r_self)) / ((t - T.r_at) * 1e6) >= kLtRound;
+}
+// at each token's start (decode: a token of an answer - the others end a run of measured tokens)
+void lane_tune_token(bool decode) {
+    LaneTune& T = g_lt;
+    const double t = now(), dt = decode && T.t_last > 0 ? t - T.t_last : -1.0;
+    T.t_last = decode ? t : 0.0;
+    bool sampled = false;
+    if (T.known && t - T.s_at >= 0.25) {   // the other programs' CPUs since the last look
+        double a = 0, s = 0;
+        if (lane_tune_cpu(a, s)) {
+            const double w = t - T.s_at;
+            if (w > 5.0) T.ring_n = 0;   // (not looked at for long: says nothing of now)
+            else {
+                T.ring_w[T.ring_i] = w;
+                T.ring_o[T.ring_i] = T.share * std::max(0.0, (a - T.s_all) - (s - T.s_self)) / (w * 1e6);
+                T.ring_i = (T.ring_i + 1) % 16, T.ring_n = std::min(16, T.ring_n + 1);
+            }
+            T.s_all = a, T.s_self = s, T.s_at = t, sampled = true;
+        }
+    }
+    if (decode) ++T.n_dec;
+    if (T.log) {
+        const unsigned long long e = g_offs.lane->experts();
+        if (dt > 0)
+            std::fprintf(T.log, "%d %.3f %llu %d %d\n", T.active, 1e3 * dt, e - T.e_last, T.cand.empty() ? 0 : T.pos < 0 ? 1 : 2,
+                         T.settle);
+        T.e_last = e;
+    }
+    if (T.cand.empty() || T.pos < 0) {   // no size on trial: the size kept, less the CPUs other programs take
+        if (sampled || T.active != T.pick) {
+            // (free: the logical CPUs past the lane and the waiting thread - the others' first)
+            const double o = std::max(lane_tune_others(0.5), lane_tune_others(1.5));
+            const int need = o >= 1.0 ? (int) (o - (T.logi - T.pick - 1) + 0.5) : 0;
+            // (never under a thread a core but one: a lane that gave whole cores away to low-priority work lost more
+            //  than it left - measured; the second threads of the cores are what it gives back)
+            lane_tune_size(std::max(std::max((T.pick + 1) / 2, std::min(T.pick, T.phys - 1)), T.pick - std::max(0, need)));
+            if ((T.active < T.pick) != T.reduced) {
+                T.reduced = T.active < T.pick;
+                if (T.reduced)
+                    std::fprintf(stderr, "lane size: %d of %d threads while other programs use %.1f CPUs\n", T.active, T.pick, o);
+                else
+                    std::fprintf(stderr, "lane size: %d threads again\n", T.pick);
+            }
+        }
+    }
+    if (!decode) return;
+    if (T.cand.empty()) {
+        if (T.next_check > 0 && T.n_dec >= T.next_check) lane_tune_begin(true), T.next_check = T.n_dec + T.gap;
+        if (T.cand.empty()) return;
+    }
+    const double o2 = lane_tune_others(2.0), o3 = lane_tune_others(3.0);
+    if (!T.beside && !T.waiting && (o2 >= kLtBusy || T.dirty >= 3)) {   // a busy PC: the trial waits (its rounds so far stay)
+        T.waiting = true, T.pos = -1, T.dirty = 0;
+        lane_tune_size(T.pick);
+        std::fprintf(stderr, "lane size: the trial of the lane's size waits - other programs use %.1f CPUs; it goes on "
+                             "when they stop\n", std::max(0.0, o2));
+    }
+    if (T.waiting) {
+        if (o3 >= 0 && o3 < kLtQuiet) {
+            std::fprintf(stderr, "lane size: the PC is quiet again - the trial goes on\n");
+        } else if (++T.waited >= kLtWaitMax && !T.check) {   // (never quiet: this PC's usual state - measured in it)
+            T.beside = true;
+            std::fprintf(stderr, "lane size: other programs keep using %.1f CPUs - the trial runs beside them\n",
+                         std::max(0.0, o2));
+        } else {
+            return;
+        }
+        T.waiting = false;
+    }
+    if (T.pos < 0) {   // a round's start (the first: once the other programs' CPUs are known)
+        if (dt < 0 || (T.known && o2 < 0) || T.n_dec < kLtWarm) return;   // (a start's first tokens are slow ones)
+        if (!T.said && !T.check) {
+            std::string s;
+            for (int n : T.cand) s += (s.empty() ? "" : ", ") + std::to_string(n);
+            std::fprintf(stderr, "lane size: trying %s threads on the answers' own tokens (the same answers; once for "
+                                 "this PC and layout)\n", s.c_str());
+        }
+        T.said = true;
+        lane_tune_round_begin(t);
+        return;
+    }
+    if (dt < 0) {   // (the run of tokens was cut: the next ones settle)
+        T.settle = std::max(T.settle, kLtAfterBreak);
+        return;
+    }
+    if (T.settle > 0) {
+        --T.settle;
+        return;
+    }
+    T.smp.push_back(dt), ++T.tokens;
+    if ((int) T.smp.size() < kLtTok) return;
+    // a block's end: its value, the next size's turn
+    const int R = (int) T.val[0].size();
+    int n = (int) T.cand.size();
+    const int j = R % 2 ? n - 1 - T.pos : T.pos;
+    std::vector<double> srt = T.smp;
+    std::sort(srt.begin(), srt.end());
+    const double cap = 3.0 * 0.5 * (srt[(size_t) kLtTok / 2 - 1] + srt[(size_t) kLtTok / 2]);
+    double v = 0;
+    for (double x : T.smp) v += std::min(x, cap);
+    T.rv[(size_t) j] = v / kLtTok;
+    T.smp.clear();
+    if (R == 0 && !T.check && j > 0) {   // (the first round climbs: no further than a size far slower than a smaller one)
+        const double low = *std::min_element(T.rv.begin(), T.rv.begin() + j);
+        if (T.rv[(size_t) j] > kLtCut * low && !T.twice) {   // (one slow block proves nothing: this size once more)
+            T.twice = true;
+            return;
+        }
+        if (T.rv[(size_t) j] > kLtCut * low) {
+            if (lane_tune_round_dirty(t)) {   // (other programs worked in this round: no proof - the round again)
+                ++T.dirty, T.pos = -1;
+                if (T.dirty < 3) lane_tune_round_begin(t);
+                else lane_tune_size(T.pick);
+                return;
+            }
+            for (int q = n - 1; q >= j; --q) lane_tune_drop(q, q > j ? -1.0 : T.rv[(size_t) q]);
+            n = j;
+        }
+        T.twice = false;
+    }
+    if (++T.pos < n) {
+        T.settle = 1;
+        lane_tune_size(T.cand[(size_t) (R % 2 ? n - 1 - T.pos : T.pos)]);
+        return;
+    }
+    T.pos = -1;
+    if (lane_tune_round_dirty(t)) ++T.dirty;   // (other programs took a CPU of this round: measured again)
+    else T.dirty = 0, lane_tune_round();
+    if (!T.cand.empty() && T.dirty < 3) lane_tune_round_begin(t);
+    else lane_tune_size(T.pick);
+}
+
 bool lane_init(Model& M, const std::string& want, int threads) {
     const Config& c = M.c;
     const int C = c.C, F = c.F, K = c.K;
@@ -5998,7 +6924,9 @@ bool lane_init(Model& M, const std::string& want, int threads) {
         std::vector<int> cand;
         // (and the logical CPUs but two where there are more: on a small desktop CPU the second thread a core still
         //  adds - Uranus' 6 cores: 29 GB/s on 6 threads, 44 on 12)
-        const int logi = (int) std::thread::hardware_concurrency();
+        //  - the CPUs this process may run on: under an affinity mask the whole PC's count made a lane far wider than
+        //  its CPUs a candidate, and now and then the idle timing kept it)
+        const int logi = ik2::lane::logical_cpus();
         for (int n : {phys / 4, phys / 2, (3 * phys) / 4, phys - 2, logi > phys + 2 ? logi - 2 : 0})
             if (n >= 1 && (cand.empty() || n > cand.back())) cand.push_back(n);
         std::vector<int> l4;   // (the timing's layers: one format - the most common one, NVFP4 in Mini's file)
@@ -6096,9 +7024,16 @@ bool lane_init(Model& M, const std::string& want, int threads) {
     CU(cudaStreamSynchronize(g_s));
     cudaFree(tb), cudaFree(sgd), cudaFree(xd), cudaFree(yd);
     cudaEventDestroy(e0), cudaEventDestroy(e1);
+    if (threads < 0) {   // (the engine's own size: tried in decode unless a start before this one kept one)
+        long long nh = 0;
+        for (int l = 0; l < c.n_layer; ++l) nh += n_host(l);
+        lane_tune_setup(cal_path, key, (int) (100 * nh / std::max(1LL, (long long) c.n_layer * c.E)));
+    } else {
+        g_lt = LaneTune{};
+    }
     std::printf("lane parity: the CPU lane on %d threads (%s rows); an expert %.0f / %.0f us on the CPU, %.0f / %.0f us "
                 "over the bus, %.0f / %.0f us on the GPU (%s)%s\n",
-                g_offs.lane->threads(), ik2::lane::rows_form(), cs.cpu[0], cs.cpu[1], cs.fetch[0], cs.fetch[1],
+                g_offs.lane->active(), ik2::lane::rows_form(), cs.cpu[0], cs.cpu[1], cs.fetch[0], cs.fetch[1],
                 cs.gpu[0], cs.gpu[1],
                 M.L[0].ty[0] == k::kNVFP4 || M.L[0].ty[0] == k::kQ8_0 ? "NVFP4 / Q8_0" : "the main down type / others",
                 cs.force == 1 ? "; every miss fetched (IK2_LANE=fetch)"
@@ -6115,6 +7050,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     wl_token(M);
     if (g_off) off_tables(M);
     if (g_lane) {   // (the lane re-timed as it runs: its figure sent when it moved by more than a tenth - a busy PC)
+        if (g_lt.on) lane_tune_token(out_mode != OutMode::kNone);
         bool moved = false;
         for (int f = 0; f < 2; ++f) {
             const double us = g_offs.lane->us_expert(f);
@@ -6145,6 +7081,22 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
         if (G.exec) CU(cudaGraphLaunch(G.exec, g_s));
         else fast_token_launches(M, W, out_mode);
     }
+#if !defined(MAYA_GPU_PORTABLE)
+    if (g_lane && g_lane_wait) {
+        // (lane parity: the token's end waited for in pauses between looks at the stream - the driver's own wait
+        //  spins without them, and the lane's thread on the same core's other logical CPU lost about a quarter of
+        //  its speed to it for the whole token)
+        bool waited = false;
+        for (;;) {
+            const cudaError_t e = cudaStreamQuery(g_s);
+            if (e == cudaSuccess) break;
+            if (e != cudaErrorNotReady) CU(e);
+            waited = true;
+            ik2::lane::relax();
+        }
+        if (waited) (void) cudaGetLastError();   // (not ready is no error to keep)
+    }
+#endif
     CU(cudaStreamSynchronize(g_s));
     two_mail_check();
     if (out_mode == OutMode::kArgmax) {
@@ -6196,7 +7148,7 @@ struct WinPicks {
 };
 WinPicks g_wpk[kMaxPeers + 1];   // [0] GPU 0, [p + 1] peer p
 bool win_by_picks(const Layer& Ly) {
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_GPU_PORTABLE)
     (void) Ly;
     return false;
 #else
@@ -6268,6 +7220,10 @@ void block_init(Model& M) {
 
 // rows [r0, r0 + n) of a planar Q8_0 matrix times x16 [T][K] (FP16): y [T][ldy] (the tensor cores, q8_tile)
 void tile_rows(const Mat& m, int r0, int n, const uint16_t* x16, int T, float* y, int ldy) {
+    if (m.nseg) {
+        for_segs(m, r0, n, [&](const Mat& part, int r) { tile_rows(part, 0, part.N, x16, T, y + r, ldy); });
+        return;
+    }
     if (!m.q8) die("the block path: a dense matrix that is not planar Q8_0");
     k::q8_tile(m.q8 + (size_t) r0 * m.K, m.q8d + (size_t) r0 * (m.K >> 5), n, m.K, x16, T, y, ldy, g_s);
 }
@@ -6281,6 +7237,10 @@ bool g_block_exact = true;
 const bool g_blk_fuse = !(getenv("IK2_BLOCK_FUSE") && !std::atoi(getenv("IK2_BLOCK_FUSE")));
 // rows [r0, r0 + n) of a dense matrix times x [T][K] (F32, rows x_ld apart): y [T][ldy], each token's mv1's
 void exact_rows(const Mat& m, int r0, int n, const float* x, int x_ld, int T, float* y, int ldy) {
+    if (m.nseg) {
+        for_segs(m, r0, n, [&](const Mat& part, int r) { exact_rows(part, 0, part.N, x, x_ld, T, y + r, ldy); });
+        return;
+    }
     if (m.q8) {
         k::mv_q8p_cols(m.q8 + (size_t) r0 * m.K, m.q8d + (size_t) r0 * (m.K >> 5), n, m.K, x, x_ld, T, y, ldy, g_s);
         return;
@@ -6433,7 +7393,7 @@ void two_send_win_part2(const Model& M, int l, int T, int p) {
 #endif
     CU(cudaSetDevice(0));
 }
-#if !defined(MAYA_USE_HIP)
+#if !defined(MAYA_GPU_PORTABLE)
 void two_send_win_mail(const Model& M, int l, Work& W, int T, bool tc, TwoGpu& G) {
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
@@ -6473,8 +7433,20 @@ void two_take_win_mail(const Model& M, Work& W, int T, int l, int p) {
 }
 #endif
 
+// (IK2_WIN_PROF=1, a measurement: a window's parts timed apart by its width, each waited for)
+static const bool g_wprof = getenv("IK2_WIN_PROF") && std::atoi(getenv("IK2_WIN_PROF"));
+static double g_wp[9][6], g_wp_t0;
+static long g_wp_n[9], g_wp_all;
+static inline void wp_lap(int T, int i) {
+    if (!g_wprof || T > 8) return;
+    CU(cudaStreamSynchronize(g_s));
+    const double t = now();
+    if (i >= 0) g_wp[T][i] += t - g_wp_t0;
+    g_wp_t0 = t;
+}
 void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
     const Config& c = M.c;
+    wp_lap(T, -1);
     const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel, S = T * c.K;
     const size_t TC = (size_t) T * C, TCb = TC * 4;
     const float qk_scale = 1.0f / std::sqrt((float) c.D);
@@ -6605,6 +7577,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                               Ly.rec_x[1], g_s);
             }
         }
+        wp_lap(T, 0);
         // the clips, the window's K and V into the cache at its positions, the attention of its queries
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
         const int window = Ly.sliding ? c.window : (1 << 30);
@@ -6687,6 +7660,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             k::attn_block_f16(q16, r_p, r_ld, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, T, ns, qk_scale,
                               Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16, g_s);
         }
+        wp_lap(T, 1);
         // the output projection and its short conv (the stream added, but where a block starts)
         const bool first = l % c.block == 0;
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
@@ -6697,6 +7671,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                       Ly.rec_old[2], Ly.rec_x[2], g_s);
         if (ab) abl_write(W.r, first ? nullptr : W.h, T, C);
         if (first) ++nb;
+        wp_lap(T, 2);
         // the MoE: its input, the router, the picks grouped by expert on the device, the experts
         {
             k::ResStates st{};
@@ -6730,8 +7705,9 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                                   g_offs.cnt, g_offs.heat, g_s);
             for (int j = 0; j < n_fl; ++j) k::off_fetch_copy(g_offs.flw + j, Ly.slot_bytes, g_offs.blocks, g_s);
         }
+        wp_lap(T, 3);
         // (exact: the token path's choice - NVFP4 on the tensor cores unless IK2_EXPERT_MMA=0, else the row dots)
-#ifdef MAYA_USE_HIP   // (AMD: the token path's default is the row dots - so is the window's)
+#ifdef MAYA_GPU_PORTABLE   // (AMD: the token path's default is the row dots - so is the window's)
         static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 0;
 #else
         static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
@@ -6744,7 +7720,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                     two_send_win_part(M, l, W, T, p);
                     continue;
                 }
-#if !defined(MAYA_USE_HIP)
+#if !defined(MAYA_GPU_PORTABLE)
                 if (g_peer[p].mail) two_send_win_mail(M, l, W, T, use_tc, g_peer[p]);
                 else
 #endif
@@ -6787,7 +7763,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                              g_fhold_d + (size_t) l * c.E, kPartBy, W.y32, g_s);
         } else if (g_two.on)
             for (int p = 0; p < g_n_peer; ++p) {
-#if !defined(MAYA_USE_HIP)
+#if !defined(MAYA_GPU_PORTABLE)
                 if (g_peer[p].mail) two_take_win_mail(M, W, T, l, p);
                 else
 #endif
@@ -6796,6 +7772,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         // (the experts' combine and the conv after it stay two launches: as one - a thread a channel, walking the
         //  tokens' picks - it took 9.4 us where the two take 7)
         k::moe_combine_f32(W.y32, g_blk.inv, g_blk.wt, T, c.K, C, W.tmp, false, g_s);
+        wp_lap(T, 4);
         ab = abl::cur();   // (the MoE write, as the attention write above)
         k::conv_block(W.tmp, C, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, 0, T, C, ab ? nullptr : W.r, C, W.h, C, Ly.rec_old[3],
                       Ly.rec_x[3], g_s);
@@ -6838,6 +7815,7 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
                 std::vector<int>* argmax_out) {
     const Config& c = M.c;
     if (T < 1 || T > kBlockMax) die("fast_block: a window of 1 .. 8 tokens");
+    lane_tune_break();
     lend_check(M, pos0 + T, true);
     wl_token(M);
     if (g_off) off_tables(M);
@@ -6848,7 +7826,8 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         k::decode_host(M.embd_type, M.embd + (size_t) tok[t] * rb, c.C, g_blk.emb_h + (size_t) t * c.C);
         g_blk.pos_h[t] = pos0 + t;
     }
-    if (!g_graph || g_kv_streaming) {   // (the swing visit's rows move between RAM and VRAM: no recorded pointers)
+    if (!g_graph || g_kv_streaming || g_wprof) {   // (the swing visit's rows move between RAM and VRAM: no recorded
+                                                   //  pointers; IK2_WIN_PROF waits inside the launches)
         fast_block_launches(M, W, T, out_mode);
     } else {
         if (g_bgraph_abl != abl::cur()) {   // (--ablate: the windows' graphs hold the launches of one setting)
@@ -6868,6 +7847,17 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         else fast_block_launches(M, W, T, out_mode);
     }
     CU(cudaStreamSynchronize(g_s));
+    if (g_wprof && T <= 8) {
+        wp_lap(T, 5);
+        ++g_wp_n[T];
+        if (++g_wp_all % 25 == 0)
+            for (int b = 1; b <= 8; ++b)
+                if (g_wp_n[b])
+                    std::fprintf(stderr, "window profile, width %d (%ld), ms: q/k/v products+convs %.1f, attention %.1f, "
+                                 "o product %.1f, router %.1f, experts %.1f, head+rest %.1f\n", b, g_wp_n[b],
+                                 g_wp[b][0] / g_wp_n[b] * 1e3, g_wp[b][1] / g_wp_n[b] * 1e3, g_wp[b][2] / g_wp_n[b] * 1e3,
+                                 g_wp[b][3] / g_wp_n[b] * 1e3, g_wp[b][4] / g_wp_n[b] * 1e3, g_wp[b][5] / g_wp_n[b] * 1e3);
+    }
     two_mail_check();
     if (out_mode == OutMode::kArgmax) {
         argmax_out->assign(W.argmax_h, W.argmax_h + T);
@@ -7046,7 +8036,7 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
     k::rms(W.tmp, M.embd_norm, T, C, c.eps, W.h, g_s);
     CU(cudaMemcpyAsync(W.pos, g_parb.pos_h, (size_t) T * 4, cudaMemcpyHostToDevice, g_s));
     auto blk = [&](int i) { return W.blocks + (size_t) i * W.blk_ld * C; };
-#ifdef MAYA_USE_HIP
+#ifdef MAYA_GPU_PORTABLE
     static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 0;
 #else
     static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
@@ -7558,7 +8548,7 @@ struct SpecCtl {
         int best = 1;
         double vb = 1.0 / c_plain;
         for (int b = 2; b <= bmax; ++b) {
-            const double v = expect(b) / c[b];
+            const double v = expect(b) / wc(b);
             if (v > vb) vb = v, best = b;
         }
         if (best == 1 && plain_run >= probe) best = std::min(probe_w, bmax);   // (a look at the acceptance again)
@@ -7568,6 +8558,12 @@ struct SpecCtl {
         if (fresh_plain > 0) {   // (a depth's first plain tokens: the gate's alone - the widths' estimate as before)
             p_now = fresh_plain == kFreshPlain ? t : std::min(p_now, t), --fresh_plain;
         } else {
+            if (!plain_meas && !warm) {   // (the first one measured: this PC's, and the widths not measured yet by its ratio)
+                plain_meas = true;
+                for (int b = 2; b <= kBlockMax; ++b)
+                    if (seen[b] < 2) c[b] = prior[b] * t / prior[1];
+                c_plain = t;
+            }
             c_plain = 0.9 * c_plain + 0.1 * t;
             p_now = p_now > 0 ? 0.7 * p_now + 0.3 * t : t;
         }
@@ -7592,6 +8588,9 @@ struct SpecCtl {
     uint64_t pauses = 0;
     void begin(int P) {
         lost = false, mt = mT = mn = 0, look = probe, n_wide = 0;
+        // (the rests and a new block's worth: each request's own - the text before it says little about this one)
+        conf_net = 0, conf_back = conf_wait = 0, vf = c_plain > 0 ? c_draft / c_plain : 0.3;
+        tr_t = tr_T = tr_lt = tr_lT = 0, tr_hold = tr_level = tr_strike = 0;
         if (!gate || !adapt) return;
         if (depth0 >= 0 && P <= depth0 + depth0 / 4 + 4096 && P >= depth0 - depth0 / 5 - 4096) return;
         depth0 = P, fresh_plain = kFreshPlain, calib = P >= kDeep;
@@ -7619,12 +8618,19 @@ struct SpecCtl {
             look = (int) std::clamp(over / (0.02 * p_now), (double) (wide ? std::max(probe, kPause) : probe), 4096.0);
         }
     }
-    void took_spec(int B, int acc, double t) {
-        took_width(B, t);
+    // (td, cf, s: the drafter's seconds of the step, its probability of each draft and the request's kind - given
+    //  where the drafter reports them: the record of the rule by confidence learns from these windows too, see `warm`)
+    void took_spec(int B, int acc, double t, double td = 0, const float* cf = nullptr, int s = 0) {
+        took_width(B, split ? std::max(t - td, 0.0) : t);
         measured(B, acc, t);
         S = decay * S + acc, F = decay * F + (acc < B - 1 ? 1 : 0);
         for (int j = 0; j + 1 < B && j <= acc; ++j)   // (draft j was reached: the j before it were kept)
             pn[j] = pos_decay * pn[j] + 1.0, pa[j] = pos_decay * pa[j] + (j < acc ? 1.0 : 0.0);
+        if (cf && B >= 2 && cf[0] >= 0) {
+            if (td > 0) note_draft(td);
+            lam_add(acc + 1, t);
+            judged(B, acc, cf, s);
+        }
         ++steps, drafted += B - 1, accepted += acc, ++hist[acc];
         plain_run = 0;
     }
@@ -7654,7 +8660,7 @@ struct SpecCtl {
         if (use_model) {
             const int bm = choose(room);
             if (bm >= 2) {
-                const double v = expect(bm) / c[bm];
+                const double v = expect(bm) / wc(bm);
                 if (src == 0 || v > vb || plain_run >= probe) vb = v, B = bm, src = 1;
             }
         }
@@ -7665,6 +8671,203 @@ struct SpecCtl {
         measured(B, acc, t);
         SL = decay * SL + acc, FL = decay * FL + (acc < B - 1 ? 1 : 0);
         ++l_steps, l_drafted += B - 1, l_accepted += acc;
+        plain_run = 0;
+    }
+    // The width from the drafter's own probability of each draft (IK2_DRAFT_CONF=0: by position alone, as before):
+    // a draft is kept about as often as the drafter was sure of it, so a step's drafts say how many are worth a
+    // window slot - the chance each is kept from the record of the drafts reached, by confidence bin and position
+    // (decayed counts; before any record the drafter's probability itself), greedy and sampled requests apart.
+    // The window then ends where the next draft's expected token no longer pays its slot's time (choose_conf).
+    static constexpr int kCB = 10;
+    bool conf_on = !(getenv("IK2_DRAFT_CONF") && !atoi(getenv("IK2_DRAFT_CONF")));
+    double qa[2][kBlockMax][kCB] = {}, qn[2][kBlockMax][kCB] = {}, QA[2][kCB] = {}, QN[2][kCB] = {};
+    double c_draft = 0;   // (a step's drafting, seconds)
+    bool plain_meas = false;
+    // The start (IK2_DRAFT_START: 1 the start below, 0 the rule above from a start's first token).  Before any
+    // record the rule above takes the drafter's own probability, which says more than the model then keeps, and it
+    // pays the drafter's step before it knows a window's worth: where that step costs about a plain token the first
+    // answers after a start ran slower than under the rule by position.  So a start runs the rule by position with
+    // the costs it always started from, the record learning from that rule's own windows (the drafter reports its
+    // probabilities either way), and the rule above takes over - greedy and sampled requests each on their own
+    // record - once the record outweighs the drafter's word: IK2_DRAFT_LEARN judged drafts (16: four times
+    // the weight q() gives the drafter's probability) in every confidence bin that holds a tenth of the judged
+    // drafts or more.  Counts of the record alone: a PC whose drafter is followed at every step is there within
+    // some tens of steps, one that drafts little stays with the rule by position for as long.  At the handover the
+    // costs become the rule's: the plain token as measured, the windows without the drafter's step (split), the
+    // widths not measured yet by the measured ones' ratio.
+    // Not on AMD: there the rule above was measured from a start's first token and found right (a PC bound by its
+    // memory bus, the drafter's step a fraction of its plain token).
+#ifdef MAYA_USE_HIP
+    static constexpr bool kWarmStart = false;
+#else
+    static constexpr bool kWarmStart = true;
+#endif
+    bool warm = getenv("IK2_DRAFT_START") ? atoi(getenv("IK2_DRAFT_START")) != 0 : kWarmStart;
+    double learn = getenv("IK2_DRAFT_LEARN") ? std::max(0.0, atof(getenv("IK2_DRAFT_LEARN"))) : 16.0;
+    bool live[2] = {false, false};   // (the rule above runs: greedy, sampled)
+    bool split = false;              // (c[]: the windows alone - a window of the rule by position adds the drafter's step)
+    uint64_t handed[2] = {0, 0};     // (the judged drafts at the handover)
+    double wc(int b) const { return split ? c[b] + c_draft : c[b]; }
+    bool learned(int s) const {
+        double n = 0, low = 0;
+        for (int b = 0; b < kCB; ++b) {
+            n += QN[s][b];
+            if (QN[s][b] < learn) low = std::max(low, QN[s][b]);
+        }
+        return n >= learn && n >= kCB * low;
+    }
+    // (a step of a request of kind s: true where the rule above chooses it)
+    bool conf_live(int s) {
+        if (!conf_on) return false;
+        if (live[s]) return true;
+        if (warm && !learned(s)) return false;
+        live[s] = true;
+        for (int b = 0; b < kCB; ++b) handed[s] += (uint64_t) (QN[s][b] + 0.5);
+        if (!warm || split) return true;   // (no other start, or the costs are the rule's already)
+        split = plain_meas = true;
+        if (p_now > 0) c_plain = p_now;
+        double r = 0;
+        int n = 0;
+        for (int b = 2; b <= kBlockMax; ++b)
+            if (seen[b] >= 2) c[b] = std::max(c[b] - c_draft, 0.25 * c[b]), r += c[b] / prior[b], ++n;
+        for (int b = 2; b <= kBlockMax; ++b)
+            if (seen[b] < 2) c[b] = n ? prior[b] * r / n : prior[b] * c_plain / prior[1];
+        return true;
+    }
+    // (the drafter's step is not free - on a PC bound by its memory bus a quarter of a token - so after drafts
+    //  while the recent drafts lose time on balance (conf_net: the seconds a drafting step saved against plain
+    //  tokens, no window: minus its own time - decayed) it rests after one that lost: 1, 2, 4 .. plain tokens,
+    //  IK2_DRAFT_REST the most (0, the default: never - on a Radeon 8065S the rests lost more windows than they saved); a step that won halves the rest, a balance back above zero ends it.
+    //  Text the drafter follows - code, lists, a long document's words - drafts at every step as before)
+    int conf_back = 0, conf_wait = 0;
+    double conf_net = 0;
+    int conf_rest = getenv("IK2_DRAFT_REST") ? std::max(0, atoi(getenv("IK2_DRAFT_REST"))) : 0;
+    // (a block of drafts is done - used up, or replaced: net the seconds it saved against plain tokens, its
+    //  drafting paid.  While the blocks lose on balance the drafter rests between them - 4, 8 .. IK2_DRAFT_REST
+    //  plain tokens (0, the default: never), twice as long after each block that lost, half after one that won - and a
+    //  balance back above zero ends the rests.  The balance is kept within a drafter step's time either way, so
+    //  that two or three blocks change the mode: plain prose is left at a plain token's speed within a few
+    //  tokens, and code after it drafts again at its first block that pays)
+    void block_done(double net) {
+        conf_net = std::clamp(0.75 * conf_net + 0.25 * net, -c_draft, c_draft);
+        // (a block that clearly paid - more than the drafter's step again: drafting at once, the rest's length
+        //  a quarter but kept, so that one lucky block in prose costs one more block and not the climb again)
+        if (net >= c_draft) conf_net = std::max(conf_net, 0.0);
+        if (net >= c_draft) conf_back /= 4;
+        else if (net > 0.5 * c_draft) conf_back /= 2;
+        else if (net <= 0 && conf_net < 0) conf_back = std::min(std::max(4, conf_back * 2), std::max(4, conf_rest));
+        conf_wait = resting() ? conf_back : 0;
+        ++blocks, rests += conf_wait > 0;
+    }
+    uint64_t blocks = 0, rests = 0;
+    bool resting() const { return conf_rest > 0 && conf_net < 0; }
+    // (IK2_DRAFT_TRUST=1, off by default: the drafting judged by what the answer really ran at - every step, the
+    //  drafter's steps that gave no window included - against plain tokens: over a stretch of kTrustN tokens and
+    //  over the request's longer run (decayed, about seventy tokens).  Where both ran slower than plain tokens the
+    //  drafter rests kTrustRest plain tokens, four times as long after each further stretch that lost, a stretch
+    //  that clearly paid one level back.  Text the drafter follows on the whole never rests - one poor stretch in
+    //  it is not a reason (the first try rested on those: a thinking answer lost 14%).  Each request starts clean.
+    //  The decision only: the tokens are the same)
+    static constexpr int kTrustN = 12, kTrustRest = 48;
+    int trust_on = getenv("IK2_DRAFT_TRUST") ? atoi(getenv("IK2_DRAFT_TRUST")) : 0;
+    double tr_t = 0, tr_T = 0, tr_lt = 0, tr_lT = 0;
+    int tr_hold = 0, tr_level = 0, tr_strike = 0;
+    uint64_t tr_rests = 0, tr_rested = 0;
+    bool trust_skip() {
+        if (tr_hold <= 0) return false;
+        --tr_hold, ++tr_rested;
+        return true;
+    }
+    void trust_add(double tokens, double secs) {
+        if (!trust_on || c_plain <= 0 || secs <= 0) return;
+        tr_t += tokens, tr_T += secs;
+        tr_lt = 0.98 * tr_lt + tokens, tr_lT = 0.98 * tr_lT + secs;
+        if (tr_t < kTrustN) return;
+        const double gain = tr_t * c_plain / tr_T;   // (above 1: the stretch beat plain tokens)
+        const double run = tr_lt * c_plain / tr_lT;  // (... the longer run)
+        if (gain < 1.0 && run < 1.0 && tr_lt >= 20.0) {
+            tr_hold = std::min(kTrustRest << (2 * tr_level), 768), tr_level = std::min(tr_level + 1, 2);
+            ++tr_rests;
+        } else if (gain > 1.05 && tr_level > 0) {
+            --tr_level;
+        }
+        tr_t = tr_T = 0;
+    }
+    // (a step's worth in tokens over the answer's rate: a plain token's, and a new block's - what the recent new
+    //  blocks' best windows were expected to give, less the drafter's step)
+    double vf = 1.0;
+    double plain_value() const { return 1.0 - lam() * c_plain; }
+    double fresh_value() const { return vf - lam() * c_draft; }
+    void note_fresh(double v) { vf = 0.8 * vf + 0.2 * v; }
+    void conf_count(int B) { ++conf_steps, conf_plain += B == 1; }
+    uint64_t conf_steps = 0, conf_plain = 0;
+    int conf_idle = 0;   // (steps in a row whose drafts gave no window)
+    static int cbin(float cf) {
+        static const float e[kCB - 1] = {0.2f, 0.35f, 0.5f, 0.65f, 0.8f, 0.9f, 0.95f, 0.98f, 0.995f};
+        int b = 0;
+        while (b < kCB - 1 && cf >= e[b]) ++b;
+        return b;
+    }
+    void judged(int B, int acc, const float* cf, int s) {   // (a window's drafts reached: kept or not, by bin and position)
+        for (int j = 0; j + 1 < B && j <= acc; ++j) {
+            const int b = cbin(cf[j]);
+            const double k = j < acc ? 1.0 : 0.0;
+            qn[s][j][b] = 0.995 * qn[s][j][b] + 1.0, qa[s][j][b] = 0.995 * qa[s][j][b] + k;
+            QN[s][b] = 0.998 * QN[s][b] + 1.0, QA[s][b] = 0.998 * QA[s][b] + k;
+        }
+    }
+    double q(int s, int j, float cf) const {
+        const int b = cbin(cf);
+        const double all = (QA[s][b] + 4.0 * cf) / (QN[s][b] + 4.0);
+        return std::min(0.99, (qa[s][j][b] + 4.0 * all) / (qn[s][j][b] + 4.0));
+    }
+    // (the width that gives the most tokens over the answer's own recent rate L: expected tokens - L x its time -
+    //  a step is worth what it adds at the rate the answer runs at, not its own ratio alone)
+    double lam_t = 0, lam_T = 0;
+    void lam_add(double tokens, double secs) { lam_t = 0.98 * lam_t + tokens, lam_T = 0.98 * lam_T + secs; }
+    double lam() const { return lam_t > 8 && lam_T > 0 ? std::max(lam_t / lam_T, 1.0 / c_plain) : 1.0 / c_plain; }
+    void note_draft(double td) { c_draft = c_draft > 0 ? 0.9 * c_draft + 0.1 * td : td; }
+    int choose_conf(int K, const float* cf, int s) {   // K drafts with their confidences: the width (1: plain)
+        int best = 1;
+        const double L = lam();
+        double vb = 1.0 - L * c_plain, e = 1.0, reach = 1.0;
+        for (int b = 2; b <= K + 1 && b <= kBlockMax; ++b) {
+            reach *= q(s, b - 2, cf[b - 2]), e += reach;
+            const double v = e - L * c[b];
+            if (v > vb) vb = v, best = b;
+        }
+        ++conf_steps;
+        if (best == 1) ++conf_plain, ++conf_idle;
+        else conf_idle = 0;
+        return best;
+    }
+    // (choose_conf's width for K drafts and its worth v, nothing counted)
+    int best_conf(int K, const float* cf, int s, double& v) const {
+        int best = 1;
+        const double L = lam();
+        double e = 1.0, reach = 1.0;
+        v = 1.0 - L * c_plain;
+        for (int b = 2; b <= K + 1 && b <= kBlockMax; ++b) {
+            reach *= q(s, b - 2, cf[b - 2]), e += reach;
+            const double w = e - L * c[b];
+            if (w > v) v = w, best = b;
+        }
+        return best;
+    }
+    // (the rests between blocks: plain tokens)
+    bool conf_skip() {
+        if (conf_wait > 0) return --conf_wait, true;
+        return false;
+    }
+    void took_conf(int B, int acc, double tw, double td, const float* cf, int s) {
+        took_width(B, tw);
+        measured(B, acc, tw + td);
+        lam_add(acc + 1, tw + td);
+        S = decay * S + acc, F = decay * F + (acc < B - 1 ? 1 : 0);
+        for (int j = 0; j + 1 < B && j <= acc; ++j)
+            pn[j] = pos_decay * pn[j] + 1.0, pa[j] = pos_decay * pa[j] + (j < acc ? 1.0 : 0.0);
+        judged(B, acc, cf, s);
+        ++steps, drafted += B - 1, accepted += acc, ++hist[acc];
         plain_run = 0;
     }
     uint64_t offered() const { return drafted + l_drafted; }
@@ -7735,6 +8938,32 @@ const bool g_draft_couple = !(getenv("IK2_DRAFT_COUPLE") && !std::atoi(getenv("I
 int g_window_check = 0;                       // IK2_WINDOW_CHECK: windows still to check against fast_token
 uint64_t g_window_rows = 0, g_window_same = 0;   // (rows checked, rows the same to the bit)
 
+// (IK2_DRAFT_REUSE: 1 a block of drafts used to its end and the rests between blocks in greedy requests, 2 in
+//  sampled ones too, 0 - the default - never: with them on, the standard speed test's three answers (text the
+//  drafter follows a little) ran about a tenth slower than without them.  Measured on a Radeon 8065S at temperature 1: the drafts after a sampled token the
+//  block did not expect are kept less - 62% against a new block's 82% - and code, tables and thinking lost 7-10%)
+const int g_draft_reuse = getenv("IK2_DRAFT_REUSE") ? std::atoi(getenv("IK2_DRAFT_REUSE")) : 0;
+FILE* g_spec_log = nullptr;   // IK2_SPEC_LOG=FILE (measurement): a line a step - see docs/SETTINGS.md
+
+// The drafter's K drafts after the anchor at position P (dr) and its probability of each (cf; -1: none given).
+void spec_drafts(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int K, const SampleCfg& sc, int* dr,
+                 float* cf, double* t_draft) {
+    const Config& c = M.c;
+    const double t0 = now();
+    static float *raw = nullptr, *anchor_h = nullptr;
+    if (!raw) raw = dalloc<float>(c.C), anchor_h = dalloc<float>(c.C);
+    embed_row(M, anchor, raw, anchor_h);
+    ik2::draft::Noise nz;
+    // (the drafter is less sure than the model where the model is sure: its logits over a share of the temperature,
+    //  IK2_DRAFT_COUPLE_T, so that its draws stay on the model's token there - any draft leaves the model's draw exact)
+    static const double couple_t = getenv("IK2_DRAFT_COUPLE_T") ? std::atof(getenv("IK2_DRAFT_COUPLE_T")) : 1.0;
+    nz.salt = sc.salt, nz.inv_temp = sc.temp > 0 ? (float) (1.0 / (sc.temp * couple_t)) : 0.0f, nz.cap = c.logit_cap;
+    drafter_propose(drafter, anchor, anchor_h, P, g_draft_head16, c.n_rows, c.n_vocab, dr, K,
+                    sc.temp > 0 && g_draft_couple ? &nz : nullptr, cf);
+    if (t_draft) *t_draft += now() - t0;
+    g_sp_draft += now() - t0;
+}
+
 // One speculative step: the anchor (the last chosen token, not run yet) at position P, B - 1 drafts after it, the B
 // verified as one window.  next: the tokens chosen after the anchor - the accepted drafts and the target's own next
 // token (the last: not run yet, the next step's anchor), cut after a stop token.  The anchor and next but its last
@@ -7742,26 +8971,22 @@ uint64_t g_window_rows = 0, g_window_same = 0;   // (rows checked, rows the same
 // given: the B - 1 drafts from elsewhere (the prompt lookup's), else the drafter's.  t_draft: the drafter's seconds.
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
                const std::vector<int>& stops, std::vector<int>& next, const int* given = nullptr,
-               double* t_draft = nullptr) {
+               double* t_draft = nullptr, const float* given_cf = nullptr, float* cf_out = nullptr) {
+    // (given with given_cf: the drafter's drafts, made before the width was chosen - spec_drafts.  cf_out: the
+    //  probabilities of the drafts made here, -1 where the drafter gives none)
     const Config& c = M.c;
     int dr[kBlockMax];
+    float cf[kBlockMax];
+    for (int j = 0; j < kBlockMax; ++j) cf[j] = given_cf ? given_cf[j] : -1.0f;
     if (given) {
         for (int j = 0; j + 1 < B; ++j) dr[j] = given[j];
     } else {
-        const double t0 = now();
-        static float *raw = nullptr, *anchor_h = nullptr;
-        if (!raw) raw = dalloc<float>(c.C), anchor_h = dalloc<float>(c.C);
-        embed_row(M, anchor, raw, anchor_h);
-        ik2::draft::Noise nz;
-        // (the drafter is less sure than the model where the model is sure: its logits over a share of the temperature,
-        //  IK2_DRAFT_COUPLE_T, so that its draws stay on the model's token there - any draft leaves the model's draw exact)
-        static const double couple_t = getenv("IK2_DRAFT_COUPLE_T") ? std::atof(getenv("IK2_DRAFT_COUPLE_T")) : 1.0;
-        nz.salt = sc.salt, nz.inv_temp = sc.temp > 0 ? (float) (1.0 / (sc.temp * couple_t)) : 0.0f, nz.cap = c.logit_cap;
-        drafter_propose(drafter, anchor, anchor_h, P, g_draft_head16, c.n_rows, c.n_vocab, dr, B - 1,
-                            sc.temp > 0 && g_draft_couple ? &nz : nullptr);
-        if (t_draft) *t_draft += now() - t0;
-        g_sp_draft += now() - t0;
+        spec_drafts(M, drafter, anchor, P, B - 1, sc, dr, cf, t_draft);
+        if (cf_out)
+            for (int j = 0; j < kBlockMax; ++j) cf_out[j] = cf[j];
     }
+    const bool looked_up = given && !given_cf;
+    std::vector<int> log_picks;
     const double t_sp0 = now();
     double t_sp1 = t_sp0;
     int tk[kBlockMax];
@@ -7793,6 +9018,7 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
         t_sp1 = now();
         int n = 0;
         while (n < B - 1 && dr[n] == g[n]) ++n;
+        if (g_spec_log) log_picks = g;
         for (int j = 0; j < n; ++j) next.push_back(dr[j]);
         next.push_back(g[n]);
     } else {
@@ -7839,7 +9065,15 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     if (sp_prof) {   // (the tail waited for: the rollback and the drafter's context)
         CU(cudaStreamSynchronize(g_s));
         g_sp_block += t_sp1 - t_sp0, g_sp_tail += now() - t_sp1, ++g_sp_n;
-        g_sp_seq += std::to_string(B) + ":" + std::to_string(m - 1) + (given ? "L " : " ");
+        g_sp_seq += std::to_string(B) + ":" + std::to_string(m - 1) + (looked_up ? "L " : " ");
+    }
+    if (g_spec_log) {   // W position width source anchor kept | draft:confidence .. | the model's tokens ..
+        if (log_picks.empty()) log_picks = next;
+        std::fprintf(g_spec_log, "W %d %d %c %d %d |", P, B, looked_up ? 'L' : given ? 'C' : 'M', anchor, m - 1);
+        for (int j = 0; j + 1 < B; ++j) std::fprintf(g_spec_log, " %d:%.4f", dr[j], cf[j]);
+        std::fprintf(g_spec_log, " |");
+        for (int t : log_picks) std::fprintf(g_spec_log, " %d", t);
+        std::fprintf(g_spec_log, "\n");
     }
 }
 
@@ -7852,6 +9086,42 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         g_img.at(pos0) < 0) {
         fast_token(M, tok[0], pos0, out_mode, logits_out, argmax_out);
         return;
+    }
+    lane_tune_break();   // (a prompt's chunk: no token's time runs over it)
+    // (IK2_PFX_WIN=1, off by default: a prompt of 2 .. 96 tokens through the verify windows, 8 tokens a window - a
+    //  window's rows are the one-token path's to the bit, its dense weights read once for its tokens.  On a PC bound
+    //  by its memory bus the chunk path below reads such a prompt no faster than it decodes (measured on a
+    //  Radeon 8065S).  The drafter's taps: a window leaves its own in rows 0 .. n - 1, moved here to the chunk's rows)
+    static const int pfx_win = getenv("IK2_PFX_WIN") ? std::atoi(getenv("IK2_PFX_WIN")) : 0;
+    if (pfx_win && T >= 2 && T <= 96 && !all_logits && spec_path() && g_block_exact && dump.empty() && !g_prof &&
+        !g_rec && !g_trace && g_pop.empty() && (!g_taps || T + kBlockMax <= g_taps_ld) && !M.V.empty() &&
+        M.V[0].rec_old[0] && M.V[0].rec_x[0]) {
+        bool img = false;
+        for (int t = 0; t < T; ++t) img = img || g_img.at(pos0 + t) >= 0;
+        if (!img) {
+            OutMode om = out_mode;
+            if (om == OutMode::kCand) om = OutMode::kLogits, g_cand.n = -1;   // (as below: the logits)
+            const int ntap = g_final_tap + 1;
+            const size_t pl = (size_t) g_taps_ld * C;
+            for (int a = 0; a < T; a += kBlockMax) {
+                const int n = std::min(kBlockMax, T - a);
+                const bool last = a + n >= T;
+                std::vector<float> lo;
+                std::vector<int> am;
+                fast_block(M, tok + a, n, pos0 + a, last ? om : OutMode::kNone, lo, &am);
+                if (g_taps && T > kBlockMax)   // (the first window's rows wait past the chunk's)
+                    for (int tp = 0; tp < ntap; ++tp)
+                        CU(cudaMemcpyAsync(g_taps + tp * pl + (size_t) (a ? a : T) * C, g_taps + tp * pl,
+                                           (size_t) n * C * 4, cudaMemcpyDeviceToDevice, g_s));
+                if (last && om == OutMode::kArgmax) argmax_out->assign(1, am.back());
+                if (last && om == OutMode::kLogits) logits_out.insert(logits_out.end(), lo.end() - c.n_vocab, lo.end());
+            }
+            if (g_taps && T > kBlockMax)
+                for (int tp = 0; tp < ntap; ++tp)
+                    CU(cudaMemcpyAsync(g_taps + tp * pl, g_taps + tp * pl + (size_t) T * C, (size_t) kBlockMax * C * 4,
+                                       cudaMemcpyDeviceToDevice, g_s));
+            return;
+        }
     }
     wl_back(M);   // (the work buffers' rows are this chunk's)
     if (T > 1 && !(T <= 8 && g_group && g_group_attn)) kv_swing(M, true, pos0);   // (run_layer_attn's staged chunks)
@@ -8229,7 +9499,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     if (rg_off) {
                         const auto& P = EC.pools[EC.layer_pool[l]];
                         const int sl = EC.loc[(size_t) l * c.E + e];
-                        gb[g] = sl >= 0 ? P.data + (size_t) sl * P.slot_bytes : g_offs.host[l] + (size_t) e * Ly.slot_bytes;
+                        gb[g] = sl >= 0 ? P.at(sl) : g_offs.host[l] + (size_t) e * Ly.slot_bytes;
                     } else {
                         gb[g] = Ly.tab_h[e];
                     }
@@ -8548,7 +9818,8 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
     }
     if (p < 0) return W.T_sup;
     const auto& P = EC.pools[p];
-    const int k_max = P.n_active - (2 * c.E + 80);   // (prefetch_layer still needs two layers' slots)
+    // (prefetch_layer still needs two layers' slots; a pool in pieces lends within its last one)
+    const int k_max = std::min(P.n_active - (2 * c.E + 80), P.lend_room());
     if (k_max <= 0) return W.T_sup;
     const size_t avail = (size_t) k_max * P.slot_bytes;
     const size_t lg_bytes = long_ctx ? (lg_want * 4 + 255) / 256 * 256 + lg_want * 2 + 256 : 0;
@@ -8980,6 +10251,63 @@ void env_set(const char* k, const char* v) {
     else unsetenv(k);
 #endif
 }
+#ifdef MAYA_USE_SYCL
+// An Arc A-series card (Alchemist, PCI device 56xx) on native Linux: its own settings, each only where it is not set
+// already (measured on an A770 16 GB, i915 driver):
+// - i915 submits a kernel in ~265 us by default; the driver's direct submission (NEOReadDebugKeys=1
+//   EnableDirectSubmission=1) takes that to a few us - decode ~2 -> ~18 tokens/s, the same tokens.  The driver reads
+//   them when it starts, so they are set before this process's first device call, where the kernel shows such a card
+//   bound to i915 (/sys/bus/pci/drivers/i915 - WSL2 and Windows have none).
+// - Fewer rows a sub-group in the experts' kernels (IK2_XE_ROWS 2, IK2_XE_Q8_ROWS 1: the same sums, the same bits),
+//   the large register file for the kernels, and a smaller staging for a larger VRAM tier (IK2_STAGE 64): decode
+//   +26%, prompt +20% at 2K and +34% at 8K on that card.
+// Battlemage, and every card on Windows and WSL2: none of it.  IK2_ARC_TUNE=0: not the second part; =1 (tests): the
+// second part on any Intel GPU and system.
+void intel_defaults() {
+    std::string said;
+    auto def = [&](const char* k, const char* v) {
+        if (const char* e = getenv(k); e && *e) return;
+        env_set(k, v);
+        said += std::string(said.empty() ? "" : " ") + k + "=" + v;
+    };
+    auto alchemist = [](long id) { return id >= 0x5690 && id <= 0x56BF; };
+    bool native_linux = false;
+#ifdef __linux__
+    {
+        std::ifstream f("/proc/sys/kernel/osrelease");
+        std::string r;
+        std::getline(f, r);
+        for (auto& ch : r) ch = (char) std::tolower((unsigned char) ch);
+        native_linux = !r.empty() && r.find("microsoft") == std::string::npos && r.find("wsl") == std::string::npos;
+    }
+    if (native_linux && !getenv("EnableDirectSubmission") && !getenv("NEOReadDebugKeys")) {
+        std::error_code ec;
+        bool on_i915 = false;
+        for (const auto& de : std::filesystem::directory_iterator("/sys/bus/pci/drivers/i915", ec)) {
+            std::ifstream fv(de.path() / "vendor"), fd(de.path() / "device");
+            std::string v, d;
+            if (!(fv >> v) || !(fd >> d)) continue;
+            if (std::strtol(v.c_str(), nullptr, 16) == 0x8086 && alchemist(std::strtol(d.c_str(), nullptr, 16)))
+                on_i915 = true;
+        }
+        if (on_i915) def("NEOReadDebugKeys", "1"), def("EnableDirectSubmission", "1");
+    }
+#endif
+    const int id = maya::sycl_compat::pci_device_id();   // (the driver starts here)
+    const char* tune = getenv("IK2_ARC_TUNE");
+    if (tune && *tune ? std::atoi(tune) != 0 : native_linux && alchemist(id)) {
+        def("IK2_XE_ROWS", "2");
+        def("IK2_XE_Q8_ROWS", "1");
+        def("IK2_STAGE", "64");
+        def("SYCL_PROGRAM_APPEND_COMPILE_OPTIONS", "-ze-opt-large-register-file");
+    }
+    if (!said.empty()) {
+        std::printf("NOTE maya-ik2: Intel GPU %04x: its own settings %s (any of them set by hand is kept; IK2_ARC_TUNE=0: "
+                    "the kernels' settings of other cards)\n", id < 0 ? 0 : id, said.c_str());
+        std::fflush(stdout);
+    }
+}
+#endif
 // this program again with the same arguments and IK2_DRAFT_PART=part, waited for; its exit code (-1: not started)
 int draft_part_run(int argc, char** argv, const char* part) {
     env_set("IK2_DRAFT_PART", part);
@@ -9120,6 +10448,8 @@ void check_hardware(int n_gpu, bool serve) {
     const cudaError_t e = cudaGetDeviceCount(&nd);
 #ifdef MAYA_USE_HIP
     const char* vendor = "AMD";
+#elif defined(MAYA_USE_SYCL)
+    const char* vendor = "Intel";
 #else
     const char* vendor = "NVIDIA";
 #endif
@@ -9140,6 +10470,9 @@ void check_hardware(int n_gpu, bool serve) {
     if (n_gpu >= 2 && !force)
         refuse("--gpus " + std::to_string(n_gpu) + ": " + (n_gpu == 2 ? "two" : "several") +
                " AMD GPUs are not supported yet" + run_anyway);
+#endif
+#ifdef MAYA_USE_SYCL   // (Intel: one GPU and the offload path - the compat layer has no second device)
+    if (n_gpu >= 2) refuse("--gpus " + std::to_string(n_gpu) + ": more than one Intel GPU is not supported yet");
 #endif
     if (n_gpu >= 2 && nd < n_gpu)
         refuse("--gpus " + std::to_string(n_gpu) + ": " + std::to_string(nd) + " GPU" + (nd == 1 ? "" : "s") + " visible");
@@ -9322,6 +10655,9 @@ void hot_round(const Model& M, bool heat) {
         //  the answers before it still finds the looped layers' experts first.)
         const ExpertCache& ECp = g_dev[0].EC;
         static const double prior_toks = getenv("IK2_HOT_PRIOR") ? std::max(0.0, std::atof(getenv("IK2_HOT_PRIOR"))) : 2048.0;
+#ifdef MAYA_USE_SYCL   // (IK2_HOT_CORE=keep: a looped layer's expert in VRAM is never given up - tests)
+        static const bool keep_core = getenv("IK2_HOT_CORE") && !std::strcmp(getenv("IK2_HOT_CORE"), "keep");
+#endif
         std::vector<int> vis_l((size_t) c.n_layer, 0);
         for (const auto& Vi : M.V) ++vis_l[(size_t) Vi.l];
         std::vector<float> Sp(g_hot.score);
@@ -9331,11 +10667,18 @@ void hot_round(const Model& M, bool heat) {
             for (int i = 0; i < nE; ++i) {
                 if (ECp.layer_pool[(size_t) i / E] != (int) pool) continue;
                 if (g_lend.placed.size() == (size_t) nE && g_lend.placed[(size_t) i]) continue;
+#ifdef MAYA_USE_SYCL   // (in a work buffer's rows already: left where it is)
+                if (g_wl.on && g_wl.placed[(size_t) i]) continue;
+                if (keep_core && g_hot.where[(size_t) i] >= 0 && vis_l[(size_t) i / E] > 1) continue;
+#endif
                 (g_hot.where[(size_t) i] < 0 ? ram : res).push_back(i);
             }
             deal(Sp);
         }
         g_lend.value.assign(Sp.begin(), Sp.end());   // (the lent rows take the next most picked by these scores)
+#ifdef MAYA_USE_SYCL   // (and not by the load's order)
+        g_tier_rank.clear();
+#endif
     } else
         for (int l = 0; l < c.n_layer; ++l) {
             ram.clear(), res.clear();
@@ -9554,7 +10897,7 @@ size_t hot_do(Model& M, size_t n) {
         if (w == 0) {
             auto& P = EC.pools[(size_t) EC.layer_pool[(size_t) l]];
             const int s = EC.loc[(size_t) cd];
-            dst = P.data + (size_t) s * P.slot_bytes;
+            dst = P.at(s);
             if (!hot_has_host(M, cd)) {
                 if (g_hot.ram_left < (long long) Ly.slot_bytes || !g_hot.bounce || !hot_pin_copy(M, cd, dst)) {
                     ++g_hot.waits_ram;
@@ -9622,8 +10965,12 @@ void hot_init(Model& M, const std::string& model, const std::vector<double>& pro
     bool iq = false;
     for (int l = 0; l < c.n_layer; ++l) iq = iq || lane_iq(M.L[(size_t) l].ty[0]) || lane_iq(M.L[(size_t) l].ty[2]);
     // (IK2_HOT_POOL=1: the places dealt a slot size at a time - one GPU's bus-fetch mode; tests until its rule is in)
+#ifdef MAYA_USE_SYCL   // (Intel: on for every type and dealt a slot size at a time - the GPU fetches every miss itself)
+    const bool pool = true;
+#else
     const bool pool = !g_lane && !g_two.on && getenv("IK2_HOT_POOL") && std::atoi(getenv("IK2_HOT_POOL")) > 0;
     if (!iq && !(he && *he)) return;
+#endif
     const int E = c.E, nE = c.n_layer * E;
     ExpertCache& EC = g_dev[0].EC;
     g_hot.where.assign((size_t) nE, -1);
@@ -9831,7 +11178,7 @@ int main(int argc, char** argv) {
     }
     g_prof = getenv("IK2_PROF") && std::atoi(getenv("IK2_PROF"));
     g_flash = !(getenv("IK2_FLASH") && !std::atoi(getenv("IK2_FLASH")));
-#ifdef MAYA_USE_HIP
+#ifdef MAYA_GPU_PORTABLE
     if (!k::attn_flash_available()) g_flash = false;   // (AMD: the fused prompt attention where its kernel is built)
 #endif
     g_mv = !getenv("IK2_MV") || std::atoi(getenv("IK2_MV"));
@@ -9859,6 +11206,9 @@ int main(int argc, char** argv) {
         while (*p && *p != ',') ++p;
         if (*p == ',') ++p;
     }
+#ifdef MAYA_USE_SYCL
+    intel_defaults();   // (before the first device call: the driver's own settings)
+#endif
     check_hardware(n_gpu, serve);
     // --gpus 2: the split (TwoGpu) - the engine runs as on one GPU (GPU 0), GPU 1 added to the token path at load;
     // IK2_EP=1 / IK2_TP=1: the older two-GPU modes on the cache path instead (IK2_UNSUPPORTED)
@@ -9882,7 +11232,7 @@ int main(int argc, char** argv) {
     // drafting run says "skip" at once where there is nothing to split: every expert in VRAM, no room for a drafter).
     // (NVIDIA; IK2_DRAFT_SPLIT=1: on AMD too, =0: off - then, and when a run fails, the one-load measurement below)
     {
-#ifdef MAYA_USE_HIP
+#ifdef MAYA_GPU_PORTABLE
         const bool split_def = false;
 #else
         const bool split_def = true;
@@ -10169,6 +11519,11 @@ int main(int argc, char** argv) {
     // (half an FP16 copy's bytes, a token's products straight over them) and tokens take the resident path
     // (IK2_FAST=0: off; IK2_GRAPH=0: its launches one by one instead of a CUDA graph a token).
     g_graph = !(getenv("IK2_GRAPH") && !std::atoi(getenv("IK2_GRAPH"))) && !maya::ablcap::on();   // (a fitting run reads each write out on the host)
+#ifdef MAYA_USE_SYCL
+    g_graph = false;   // (Intel: no graphs - every launch as it comes)
+    // (the products' path of this run, one line: oneMKL where its libraries are found, else the engine's own kernels)
+    std::fprintf(stderr, "maya (Intel): %s\n", maya::sycl_compat::product_path().line.c_str());
+#endif
     g_block = !(getenv("IK2_BLOCK") && !std::atoi(getenv("IK2_BLOCK")));
     g_block_exact = !(getenv("IK2_BLOCK_EXACT") && !std::atoi(getenv("IK2_BLOCK_EXACT")));
     g_window_check = getenv("IK2_WINDOW_CHECK") ? std::atoi(getenv("IK2_WINDOW_CHECK")) : 0;
@@ -10178,7 +11533,14 @@ int main(int argc, char** argv) {
                         "window would then change the answers\n");
         g_block = false;
     }
+#ifdef MAYA_USE_SYCL
+    // (Intel: a token's attention on the scalar kernels - the tensor-core kernel's portable form there is recompiled
+    //  for want of registers and reads the cache slowly: on an Arc B580 the scalar kernels decode about 1.3x as fast
+    //  after a 2 K prompt and 1.6x after an 8 K one, the same tokens.  IK2_ATTN_MMA=1: that kernel.)
+    g_attn_mma = c.D == 128 && c.H / c.KV <= 8 ? (getenv("IK2_ATTN_MMA") ? std::atoi(getenv("IK2_ATTN_MMA")) : 0) : 0;
+#else
     g_attn_mma = c.D == 128 && c.H / c.KV <= 8 ? (getenv("IK2_ATTN_MMA") ? std::atoi(getenv("IK2_ATTN_MMA")) : 1) : 0;
+#endif
     g_mma_split = k::attn_decode_mma_blocks(c.KV);
     if (getenv("IK2_ATTN_S8")) k::attn_decode_mma_set_s8(std::atoi(getenv("IK2_ATTN_S8")) != 0);   // (AMD: 0 = h4)
     if (getenv("IK2_ATTN_RDNA")) k::attn_decode_rdna_set(std::atoi(getenv("IK2_ATTN_RDNA")));   // (AMD RDNA 3 / 4: 1 = on)
@@ -10248,7 +11610,12 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+#ifdef MAYA_USE_SYCL   // (IK2_RESERVE_MB, tests: a file that only just fits a card run with every expert in VRAM)
+        const size_t reserve = getenv("IK2_RESERVE_MB") ? (size_t) std::atoll(getenv("IK2_RESERVE_MB")) << 20
+                                                        : (size_t) 3 << 29;
+#else
         const size_t reserve = (size_t) 3 << 29;   // (the work buffers and a quarter of a GiB of room: 1.5 GiB)
+#endif
         // (an APU: the host copy of the cache path is the same RAM again, so where every expert fits they all stay
         //  whatever their size - --cache-gb given: its cap as everywhere)
         bool fits = exp_b + dense_b + kv_b + reserve <= fr0 &&
@@ -10402,7 +11769,15 @@ int main(int argc, char** argv) {
                           "whole cache in VRAM (plain decoding)";
             else if (le && *le && !lane0)
                 off_why = "IK2_LANE asks for lane parity, and the verify window has mode A's arithmetic (plain decoding)";
-#ifndef MAYA_USE_HIP
+#ifdef MAYA_USE_SYCL
+            // (Intel, a 12 GB card: a window of 2 .. 6 rows takes 6 to 10 times a token's time - its misses
+            //  are fetched for every row and its experts are the portable kernels - and the drafter's room comes
+            //  from the tier: plain decoding is about a third faster.  --drafting on still loads it.)
+            else if (drafting == "auto")
+                off_why = "on this GPU a verify window with experts fetched from host memory costs more than the "
+                          "tokens it saves (plain decoding; --drafting on: the drafter anyway)";
+#endif
+#ifndef MAYA_GPU_PORTABLE
             // (NVIDIA: plain decoding there is lane parity where that is the faster mode, the window mode A's -
             //  --drafting auto measures the two once on this PC, below; a remembered choice of a drafter: mode A)
             else if (!lane0 && drafting == "auto" && draft_choice < 0)
@@ -10859,6 +12234,10 @@ int main(int argc, char** argv) {
         !(getenv("IK2_ALLOC") && std::string(getenv("IK2_ALLOC")) == "hostalloc"))
         pin_later = g_offs.tab = true;
 #endif
+#ifdef MAYA_USE_SYCL   // (Intel: memory that exists cannot be registered - the experts are read into host memory that
+                       //  is the device's too, every layer's allocated here: IK2_ALLOC=hostalloc's way)
+    pin_later = g_offs.tab = false;
+#endif
     if (host_mmap) {
         if (g_cpu) die("IK2_HOST=mmap with the CPU lane");
         if (g_off_want) die("IK2_HOST=mmap with the offload path (it reads pinned host memory: IK2_OFF=0)");
@@ -11122,8 +12501,10 @@ int main(int argc, char** argv) {
         auto q6 = [](const Mat& m) { return m.raw && !m.q8 && m.type == k::kQ6_K; };
         bool any_q6 = q6(M.out_w);
         for (const Layer& Ly : M.L)
-            for (const Mat* m : {&Ly.wq, &Ly.wk, &Ly.wv, &Ly.wr, &Ly.wgate, &Ly.wo, &Ly.wqkvrg, &Ly.wqrg})
+            for (const Mat* m : {&Ly.wq, &Ly.wk, &Ly.wv, &Ly.wr, &Ly.wgate, &Ly.wo, &Ly.wqkvrg, &Ly.wqrg}) {
                 any_q6 = any_q6 || q6(*m);
+                for (int i = 0; i < m->nseg; ++i) any_q6 = any_q6 || q6(m->seg[i]);
+            }
         if (any_q6) k::q6k_cols_reserve();
     }
     {   // (the VRAM line's verify window: what the steps above took on GPU 0 beside the drafter's head copy)
@@ -11138,6 +12519,7 @@ int main(int argc, char** argv) {
     CU(mem_info(&fr, &tot));
     Work& W = g_dev[d].W;
     W.Tm = std::max(chunk, 1);
+    mem_log("before the work buffers");
     W.ctx = ctx;
     W.nk_max = std::min(ctx, ctx);
     // Tokens a layer-major prefill pass (every expert not in VRAM streams in once a pass): 16384 when there is room
@@ -11294,6 +12676,7 @@ int main(int argc, char** argv) {
         CU(cudaMemset(Vi.h_attn, 0, 3 * C * 4));
         CU(cudaMemset(Vi.h_mlp, 0, 3 * C * 4));
     }
+    mem_log("before the staging");
     ExpertCache& EC = g_dev[d].EC;
     if (g_off_want && d == 0) {   // the offload path's staging: 2 K slots a slot size (an expert's bytes)
         g_offs.pool.assign(c.n_layer, -1);
@@ -11305,11 +12688,83 @@ int main(int argc, char** argv) {
             g_offs.pool[l] = (int) (it - sizes.begin());
             if (it == sizes.end()) sizes.push_back(sb);
         }
+#ifdef MAYA_USE_SYCL
+        // (Intel: the staging is the part of the VRAM that follows the text - an expert fetched once stays for the
+        //  tokens after it, where the tier is the profile's fixed choice.  A third of the VRAM the experts get, no
+        //  more than half of what does not fit, shared by the slot sizes: on a 12 GB card the decode after a short
+        //  prompt is 1.4x the 2 K slots', after a long one 1.09x, the same tokens.  IK2_STAGE: the slots by hand.)
+        int st_auto = 2 * c.K;
+        std::vector<int> st_per;
+        {
+            size_t fr_s = 0, tot_s = 0, per = 0;
+            CU(mem_info(&fr_s, &tot_s));
+            for (size_t sb : sizes) per += sb;
+            const size_t have = fr_s > ((size_t) 1 << 30) ? fr_s - ((size_t) 1 << 30) : 0;
+            const size_t lack = host_total > have ? host_total - have : 0;
+            if (per)
+                st_auto = (int) std::min<size_t>(512, std::max<size_t>(2 * c.K, std::min(have / 3, lack / 2) / per));
+            // (a looped model, the looped order: the staging leaves the tier the room of the looped layers whole -
+            //  every visit of theirs then finds its experts in VRAM - where that still leaves it 2 K slots a size;
+            //  the tier takes what is left below, less the same quarter of a GiB.  IK2_STAGE as before.)
+            // (IK2_TIER_CORE=whole only: on a 12 GB card it fetched more a token than the wider staging - 266 vs 255
+            //  MiB at a 16 K context, 319 vs 249 at 32 K)
+            const char* tc = getenv("IK2_TIER_CORE");
+            const bool core_whole = tc && !std::strcmp(tc, "whole");
+            const int ord = ik2::tier::forced_order(getenv("IK2_TIER_ORDER"));
+            if (per && c.n_pass > 1 && (ord < 0 || ord == 2) && !getenv("IK2_STAGE") && core_whole) {
+                std::vector<int> vis(c.n_layer, 0);
+                for (const auto& Vi : M.V) ++vis[Vi.l];
+                size_t core = (size_t) 32 << 20;   // (the staging's own lists and the tier's rounding)
+                for (int l = 0; l < c.n_layer; ++l)
+                    if (vis[l] > 1) core += (size_t) c.E * ((M.L[l].slot_bytes + 255) / 256 * 256);
+                const size_t room_t = (size_t) (getenv("IK2_ROOM_MB") ? std::atof(getenv("IK2_ROOM_MB")) : 256.0) << 20;
+                const size_t left = fr_s > room_t + core ? fr_s - room_t - core : 0;
+                if (left / per >= (size_t) (2 * c.K) && left / per < (size_t) st_auto) {
+                    st_auto = (int) (left / per);
+                    std::printf("staging: %d slots a size, so that the tier holds the looped layers whole (%.2f GiB)\n",
+                                st_auto, core / 1073741824.0);
+                } else if (left / per < (size_t) (2 * c.K))
+                    std::printf("NOTE maya-ik2: the looped layers (%.2f GiB) do not fit the VRAM tier whole beside the "
+                                "staging at this context\n", core / 1073741824.0);
+            }
+        }
+        // (every slot size the same count: Mini's 4 last layers - slots twice the others', 4 of a token's 48 visits -
+        //  dealt fewer by their visits, or more by their bytes, both fetched more bytes a token: 273 / 314 vs 251 MiB)
+        st_per.assign(sizes.size(), st_auto);
+        if (const char* se = getenv("IK2_STAGE")) {   // (by hand: one figure, or one a slot size - "400,32")
+            int last = st_auto;
+            for (size_t i = 0; i < st_per.size(); ++i) {
+                if (se && *se) last = std::atoi(se);
+                st_per[i] = last;
+                if (se) se = std::strchr(se, ','), se = se ? se + 1 : nullptr;
+            }
+        }
+        for (int& n : st_per) n = std::max(c.K, n);
+        size_t st_i = 0;
+#else
         const int n_st = std::max(c.K, getenv("IK2_STAGE") ? std::atoi(getenv("IK2_STAGE")) : 2 * c.K);
+#endif
         for (size_t sb : sizes) {
+#ifdef MAYA_USE_SYCL
+            int n_st = st_per[st_i++];
+            // (Intel: a slot size's staging the driver refuses in one allocation, larger than the most it gives in
+            //  one: as many slots as one allocation holds - the kernels address the staging as one block)
+            uint8_t* st_whole = nullptr;
+            if ((size_t) n_st * sb > maya::sycl_compat::max_alloc() &&
+                cudaMalloc(&st_whole, (size_t) n_st * sb) != cudaSuccess) {
+                const int n1 = std::max(c.K, (int) (maya::sycl_compat::max_alloc() / sb));
+                std::printf("staging: %d slots of %.1f MiB instead of %d (the most this GPU gives in one allocation)\n",
+                            n1, sb / 1048576.0, n_st);
+                n_st = n1, st_whole = nullptr;
+            }
+#endif
             k::OffStage st;
             st.sb = sb, st.n = n_st;
+#ifdef MAYA_USE_SYCL
+            st.data = st_whole ? st_whole : dalloc<uint8_t>((size_t) n_st * sb);
+#else
             st.data = dalloc<uint8_t>((size_t) n_st * sb);
+#endif
             st.tag = dalloc<int>(n_st);
             st.used = dalloc<uint32_t>(n_st);
             st.hand = dalloc<int>(1);
@@ -11352,6 +12807,7 @@ int main(int argc, char** argv) {
         CU(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
         g_offs.blocks = std::max(8, 2 * sms);
     }
+    mem_log("after the staging");
     // The drafter, now that the work buffers have their VRAM: it takes room only where the cache still holds every
     // expert beside it (the resident path, the plan's - drafting never changes it) - its context rows in FP16, else
     // in FP8 (2 KiB a position instead of 4: the drafts only, the target checks every token; IK2_DRAFT_KV=f16 / fp8
@@ -11416,7 +12872,26 @@ int main(int argc, char** argv) {
                 } else {
                 dr = ik2::draft::load(draft_path, c.C, ctx, g_blas, g_s, kv8 != 0);
                 if (draft_head) {
+                {
+                    // (IK2_DRAFT_VOCAB=FILE: int32 token ids, the most frequent first - the drafts among the first
+                    //  IK2_DRAFT_VOCAB_N of them, 16384; the drafter's step then reads that many rows of the head)
+                    if (const char* vf = getenv("IK2_DRAFT_VOCAB"); vf && *vf) {
+                        std::vector<int> ids;
+                        if (FILE* f = std::fopen(vf, "rb")) {
+                            int32_t v;
+                            std::vector<char> seen((size_t) c.n_vocab, 0);
+                            while (std::fread(&v, 4, 1, f) == 1)
+                                if (v >= 0 && v < c.n_vocab && !seen[v]) seen[v] = 1, ids.push_back(v);
+                            std::fclose(f);
+                        }
+                        const int want = getenv("IK2_DRAFT_VOCAB_N") ? std::atoi(getenv("IK2_DRAFT_VOCAB_N")) : 16384;
+                        const int n = std::min({(int) ids.size(), want, 65504}) / 32 * 32;
+                        if (n >= 1024) ik2::draft::set_vocab(dr, ids.data(), n);
+                        std::printf("drafter: a draft vocabulary of %d tokens (%d in %s)\n", n >= 1024 ? n : 0,
+                                    (int) ids.size(), vf);
+                    }
                     ik2::draft::fold(dr, draft_head, c.n_rows);
+                }
                 } else {
                     ik2::draft::fold_q8(dr, M.out_w.q8, M.out_w.q8d, c.n_rows);
                     ik2::draft::set_head_q8(dr, M.out_w.q8, M.out_w.q8d);
@@ -11464,15 +12939,59 @@ int main(int argc, char** argv) {
         }
         std::fflush(stdout);
     }
+    mem_log("before the tier");
     CU(mem_info(&fr, &tot));
     // (what is left free: 2 GiB beside a cache that streams experts in and out; a quarter of one when every expert
     //  stays in VRAM - nothing more is allocated but a token's graph; the offload path: IK2_ROOM_MB, 1 GiB)
+#ifdef MAYA_USE_SYCL
+    // (Intel: the offload path only; a quarter of a GiB stays free - a 2 K prompt and 200 tokens ran the same
+    //  with none left on a 12 GB card.  IK2_ROOM_MB as elsewhere.)
+    const size_t room = (size_t) (getenv("IK2_ROOM_MB") ? std::atof(getenv("IK2_ROOM_MB")) : 256.0) << 20;
+#else
     const size_t room = g_fast_want ? (size_t) 256 << 20
                       : g_off_want ? (size_t) (getenv("IK2_ROOM_MB") ? std::atof(getenv("IK2_ROOM_MB")) : 1024.0) << 20
                                    : (size_t) 2 << 30;
+#endif
     const size_t budget = std::min((size_t) (cache_gb * 1073741824.0), fr > room ? fr - room : (size_t) 0);
     EC.tp = g_tp ? d : -1;
     EC.tier_only = g_off_want && d == 0 && !(getenv("IK2_TIER_MIN") && std::atoi(getenv("IK2_TIER_MIN")));
+    // Windows with an NVIDIA card (#1378): the experts this tier leaves in RAM are pinned for the GPU, and Windows locks
+    // only part of the RAM - where they pass the process's pinning budget left (the #1366 figures, read, no pin tried)
+    // the pinning will be refused and the load goes on on the cache path, which needs a layer's every expert in each
+    // pool at once.  The tier sized by picks alone left pools under that (2 of 4 on a 72 GB card, all on a 24 GB one)
+    // and the start ended there.  So the pools are planned with the cache path's least from the start, said in one
+    // line; the pinning then holds itself to the budget (below the warm: no pin that would be refused is tried).  No
+    // budget read, the experts under it, or a tier too small for one pool of a layer's experts: the plan as before.
+    // IK2_TIER_CACHE_MIN=0: as before
+    if (EC.tier_only && pin_later && !(getenv("IK2_TIER_CACHE_MIN") && !std::atoi(getenv("IK2_TIER_CACHE_MIN")))) {
+        size_t all_b = 0, one_b = 0;   // (every expert's bytes; a layer's experts in the largest slots)
+        for (int l = 0; l < c.n_layer; ++l) {
+            all_b += (size_t) c.E * M.L[l].slot_bytes;
+            one_b = std::max(one_b, (size_t) c.E * ((M.L[l].slot_bytes + 255) / 256 * 256));
+        }
+        const size_t need = all_b > budget ? all_b - budget : 0;
+        uint64_t left = 0;
+        // (the pinning below holds itself to the budget less IK2_PIN_ROOM_MB; a quarter of a GiB more here for what
+        //  the tier's whole slots and the runs' end pages add to the experts left in RAM)
+        if (need > 0 && one_b <= budget && pin_budget_left(left) &&
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+            // (Windows with an NVIDIA card: the margin kept under the budget too - the pinning below, winpin)
+            maya::core::winpin::experts_cap(left, pin_budget_room()) < need + ((size_t) 256 << 20)) {
+#else
+            left < need + pin_budget_room() + ((size_t) 256 << 20)) {
+#endif
+            EC.cache_min = true;
+            std::printf("NOTE maya-ik2: the %.1f GiB of experts the VRAM tier does not hold pass what Windows lets this "
+                        "engine pin (%.1f GiB left) - the tier is planned for the cache path, which reads the ones "
+                        "over that from the model files (slower than the offload path; IK2_TIER_CACHE_MIN=0: the plan "
+                        "as before)\n",
+                        need / 1073741824.0, left / 1073741824.0);
+            std::fflush(stdout);
+        }
+    }
+    // (IK2_TIER_CACHE_MIN=2: that plan on any system, no budget known - tests, with IK2_PIN_CAP_GB for a refusal)
+    if (const char* cm = getenv("IK2_TIER_CACHE_MIN"); cm && std::atoi(cm) == 2 && EC.tier_only && pin_later)
+        EC.cache_min = true;
     std::vector<double> off_value;   // (the offload path: the profile's picks an expert, the tier's pools sized by them)
     if (g_off_want && d == 0)
         if (const char* wf = getenv("IK2_WARM"); wf && *wf)
@@ -11494,7 +13013,7 @@ int main(int argc, char** argv) {
     int mode_pred = -1;        // (the decode mode the load below will choose: 0 mode A, 1 lane parity, -1 not worked out)
     auto picks_share = [&]() {   // (v1.1.82's tier - the pools sized by picks a byte, each the most picked - its share)
         ExpertCache T;
-        T.tp = EC.tp, T.tier_only = EC.tier_only;
+        T.tp = EC.tp, T.tier_only = EC.tier_only, T.cache_min = EC.cache_min;
         T.init(M.L, dual() ? -1 : d, c.n_layer, c.E, budget, &off_value, nullptr, false);
         std::vector<char> held((size_t) c.n_layer * c.E, 0);
         for (size_t p = 0; p < T.pools.size(); ++p) {
@@ -11511,10 +13030,13 @@ int main(int argc, char** argv) {
         return all > 0 ? hit / all : 0.0;
     };
     if (g_off_want && d == 0 && !off_value.empty()) {
-        int want = ik2::tier::forced_order(getenv("IK2_TIER_ORDER"));
-        if (want < 0) {   // (the decode mode the load below will choose - its own rules)
+        // (the decode mode the load below will choose - its own rules - worked out under a forced order too: the
+        //  recent experts follow the mode, not the order)
+        const int forced = ik2::tier::forced_order(getenv("IK2_TIER_ORDER"));
+        int want = 0;
+        {
             const char* le = getenv("IK2_LANE");
-#ifdef MAYA_USE_HIP
+#ifdef MAYA_GPU_PORTABLE
             const char* lane_def = "0";
 #else
             const char* lane_def = "auto";
@@ -11530,7 +13052,7 @@ int main(int argc, char** argv) {
                 if (lw != "auto") want = 1;
                 else if (lane_calib_read(lane_calib_path(), lane_calib_key(M, thr), cal, th)) {
                     g_tier_h_picks = picks_share();
-#if !defined(MAYA_USE_HIP) && !defined(_WIN32)
+#if !defined(MAYA_GPU_PORTABLE) && !defined(_WIN32)
                     // (where the recent experts switch on by themselves - the rule below: the misses they and the
                     //  lent rows leave)
                     const char* re = getenv("IK2_RECENT");
@@ -11546,16 +13068,24 @@ int main(int argc, char** argv) {
                                       : ik2::tier::lane_estimate(g_tier_h_picks, c.K, cal.lat, cal.cpu[0], cal.fetch[0],
                                                                  cal.gpu[0], g_keep_f).lane;
                 } else
-                    want = 1, tier_guess = true;
+                    want = 1, tier_guess = forced < 0;
             }
             mode_pred = want;
+            if (forced >= 0) want = forced;
+#ifdef MAYA_USE_SYCL
+            // (Intel: the GPU fetches every miss itself - a looped layer whole in VRAM saves its three visits' copies;
+            //  B580, 12 GB: decode 1.2x the picks order's, the same tokens.  Past the looped layers the room goes to
+            //  the other layers' most picked experts, not to those layers whole: the looped order.)
+            if (forced < 0 && c.n_pass > 1) want = 2;
+#endif
         }
-        if (want == 1) {
+        if (want >= 1) {
             std::vector<int> visits(c.n_layer, 0);
             for (const auto& Vi : M.V) ++visits[Vi.l];
             std::vector<size_t> sb(c.n_layer);
             for (int l = 0; l < c.n_layer; ++l) sb[l] = M.L[l].slot_bytes;
-            tier_order = ik2::tier::layer_order(visits, sb, off_value, c.E);
+            tier_order = want == 2 ? ik2::tier::looped_order(visits, sb, off_value, c.E)
+                                   : ik2::tier::layer_order(visits, sb, off_value, c.E);
             tier_rank = ik2::tier::ranks(tier_order);
             if (g_tier_h_picks < 0) g_tier_h_picks = picks_share();
         }
@@ -11584,7 +13114,7 @@ int main(int argc, char** argv) {
         //  the ring's size - there by IK2_RECENT=1 until it is measured.  Windows pins the kept experts' RAM too and
         //  locks only part of the RAM for the GPU (#1378), so there only where that fits - the check below)
         bool on = rv >= 1;
-#if !defined(MAYA_USE_HIP)
+#if !defined(MAYA_GPU_PORTABLE)   // (NVIDIA; AMD and Intel by IK2_RECENT=1)
         if (rv < 0 && c.n_pass > 1 && !off_value.empty() && mode_pred == 0) on = true;
 #endif
         if (on) {
@@ -11750,12 +13280,132 @@ int main(int argc, char** argv) {
         }
     }
     bool off_cache = false;   // (the experts the tier does not hold not all pinned: the cache path instead, below)
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+    bool two_early_done = false;   // (the split made before the pinning, below)
+#endif
     if (g_off_want && d == 0) {   // the offload path: the tier is what the cache holds (warmed above), tables a layer
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+        // Windows with an NVIDIA card, --gpus 2 and more (#1320, #1381): the experts GPU 0's tier does not hold are
+        // pinned in RAM before the split gives the other GPUs theirs, and Windows locks only part of the RAM for the
+        // GPU (#1378) - a PC whose cards hold the whole model between them stopped at the pinning, and since v1.1.89
+        // goes on on the cache path with GPU 0 alone.  Where the pinning is known to fail - the experts to pin pass the
+        // pinning budget left (the read #1378's tier plan above makes) or the RAM / commit free now - the split is made
+        // first: the experts the other GPUs take are marked as the tier's are (no copy in RAM, copied to their GPU from
+        // the files' mapping), and only what no GPU holds is read and pinned.  A model with looped layers only (Inkling
+        // 2 Mini, the one this ran on; its prompts run on GPU 0 and read the other GPUs' experts from the files).
+        // Everywhere else, and where the pinning fits: the load as before, the split after the pinning.
+        // IK2_SPLIT_EARLY=1: always (tests, or a PC whose pinning is refused under the budget); =0: never
+        if (pin_later && g_two.want && c.n_pass > 1) {
+            size_t need = 0;   // (the experts GPU 0's tier does not hold)
+            for (int l = 0; l < c.n_layer; ++l)
+                for (int e = 0; e < c.E; ++e) need += EC.loc[(size_t) l * c.E + e] >= 0 ? 0 : M.L[l].slot_bytes;
+            const char* se = getenv("IK2_SPLIT_EARLY");
+            bool early = se && *se && std::atoi(se) != 0;
+            double left_gb = -1, free_gb = -1;   // (-1: not read)
+            if (!(se && *se)) {
+                // (the same rule as the pinning's below: the budget left less its margin and IK2_PIN_ROOM_MB, a quarter
+                //  of a GiB for the runs' end pages - where that pinning would leave experts out, the split comes first)
+                if (uint64_t left = 0; pin_budget_left(left)) {
+                    left_gb = left / 1073741824.0;
+                    early = maya::core::winpin::experts_cap(left, pin_budget_room()) < need + ((size_t) 256 << 20);
+                }
+                MEMORYSTATUSEX ms{};
+                ms.dwLength = sizeof ms;
+                if (GlobalMemoryStatusEx(&ms)) {
+                    const uint64_t fr_ram = std::min<uint64_t>(ms.ullAvailPhys, ms.ullAvailPageFile);
+                    free_gb = fr_ram / 1073741824.0;
+                    early = early || fr_ram < need;
+                }
+            }
+            if (early && need > 0) {
+                std::printf("the split: made before the pinning - the %.1f GiB of experts GPU 0's tier does not hold %s "
+                            "(pinning budget left %.1f GiB, RAM free %.1f GiB; IK2_SPLIT_EARLY=0: pinned first, as "
+                            "before)\n", need / 1073741824.0,
+                            se && *se ? "by IK2_SPLIT_EARLY" : "would not all be pinned by Windows", left_gb, free_gb);
+                std::fflush(stdout);
+                for (int l = 0; l < c.n_layer; ++l) {   // (the split's tables read these: made here, not below)
+                    Layer& Ly = M.L[l];
+                    Ly.tab_blob = dalloc<const uint8_t*>(c.E);
+                    for (int r = 0; r < 3; ++r)
+                        if (!Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
+                }
+                g_split_early = true;   // (mode A: split_lane_ok)
+                pfx_reserve(M, g_dev[0].W.T_sup);   // (prompts on every GPU: their scratch before the split's room)
+                // (no GPU beside GPU 0 took an expert: one GPU, its decode mode chosen as before)
+                if (!two_setup(M, EC, off_value)) g_split_early = false;
+                two_early_done = true;
+            }
+        }
+#endif
         if (pin_later) {   // the experts the tier does not hold: read into their blocks, then pinned a run at a time
             const double tp0 = now();
             for (int l = 0; l < c.n_layer; ++l)
                 for (int e = 0; e < c.E; ++e) M.L[l].nopin[e] = EC.loc[(size_t) l * c.E + e] >= 0;
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+            if (two_early_done && g_two.on) {   // (the experts neither GPU 0's tier nor the other GPUs hold: the rest)
+                for (int l = 0; l < c.n_layer; ++l)
+                    for (int e = 0; e < c.E; ++e)
+                        M.L[l].nopin[e] = (EC.loc[(size_t) l * c.E + e] >= 0) || (g_two.on && g_held[(size_t) l * c.E + e]);
+                // (every expert has a home: GPU 0's tier, another GPU that is on, or the RAM pinned below.  One marked
+                //  out of RAM without a GPU: a debug build stops here; a release build keeps it in RAM, one line)
+                int lost = 0;
+                for (int i = 0; i < c.n_layer * c.E; ++i) {
+                    const int h = g_held.size() == (size_t) c.n_layer * c.E ? g_held[(size_t) i] : 0;
+                    const bool gpu = EC.loc[(size_t) i] >= 0 || (h >= 1 && h <= g_n_peer && g_peer[h - 1].on);
+                    if (M.L[(size_t) i / c.E].nopin[(size_t) i % c.E] && !gpu)
+                        M.L[(size_t) i / c.E].nopin[(size_t) i % c.E] = 0, ++lost;
+                }
+                if (lost) {
+#ifndef NDEBUG
+                    die("the split: " + std::to_string(lost) + " experts marked out of RAM are on no GPU (the early "
+                        "split's marks)");
+#else
+                    std::printf("NOTE maya-ik2: the split: %d experts were marked out of RAM without a GPU that holds "
+                                "them - kept in RAM (please report this line)\n", lost);
+                    std::fflush(stdout);
+#endif
+                }
+            }
+#endif
             g_split_unpin = split_unpin_plan(M, off_value);   // (the split's share out of RAM where it does not fit)
+            // The experts over the system's pinning budget get no copy in RAM (#1378): no pin that the system would
+            // refuse is tried - after one Windows refused, the card refused every allocation of the load - and
+            // nothing is read into RAM that could not be pinned.  They are marked as the tier's are (nopin: copied in
+            // from where the files are mapped when they are picked), the most picked keep their pinned copies, and the
+            // load goes on on the cache path below.  No budget known (Linux, AMD), or all of them under it: none.
+            size_t file_b = 0;        // (their bytes)
+            bool by_budget = false;   // (the pinning held to the budget: no refusal met)
+            if (uint64_t left = 0; !(getenv("IK2_PIN_CAP_GB") && *getenv("IK2_PIN_CAP_GB")) && pin_budget_left(left)) {
+#ifdef _WIN32
+                const size_t pgb = 2 * 4096;   // (a run's first and last page, counted with every expert: never under)
+#else
+                const size_t pgb = 2 * (size_t) sysconf(_SC_PAGESIZE);
+#endif
+                size_t need = 0;
+                std::vector<int> idx;
+                for (int l = 0; l < c.n_layer; ++l)
+                    for (int e = 0; e < c.E; ++e)
+                        if (!M.L[l].nopin[e]) need += M.L[l].slot_bytes + pgb, idx.push_back(l * c.E + e);
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                // (Windows with an NVIDIA card: never up to the whole budget left - Windows refused pins 0.1 to 0.6 GiB
+                //  under it, and after one the card took no allocation (#1378, #1366).  max(1.5 GiB, 3%) of it stays
+                //  unpinned beside IK2_PIN_ROOM_MB: winpin::experts_cap)
+                const size_t room = pin_budget_room(), cap = (size_t) maya::core::winpin::experts_cap(left, room);
+#else
+                const size_t room = pin_budget_room(), cap = left > room ? (size_t) left - room : 0;
+#endif
+                if (need > cap) {
+                    by_budget = true;
+                    if (!off_value.empty())
+                        std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return off_value[a] > off_value[b]; });
+                    size_t acc = 0;
+                    for (int i : idx) {
+                        Layer& Ly = M.L[i / c.E];
+                        if (acc + Ly.slot_bytes + pgb <= cap) acc += Ly.slot_bytes + pgb;
+                        else Ly.nopin[i % c.E] = 1, file_b += Ly.slot_bytes;
+                    }
+                }
+            }
 #ifndef _WIN32
             {   // (the RAM for them checked first: a PC short of it told so in one line, not ended by the system)
                 size_t need = 0;
@@ -11849,7 +13499,10 @@ int main(int argc, char** argv) {
             const size_t piece_b = (size_t) (std::max(1.0, chk_e && *chk_e ? std::atof(chk_e) : 256.0) * 1048576.0);
             const bool pieces_always = chk_e && *chk_e;
             std::atomic<bool> refused{false};
-            std::atomic<size_t> reg_b{0}, left_b{0};   // (pinned ranges' bytes; the experts' left in plain RAM)
+            std::atomic<size_t> reg_b{0}, left_b{0};   // (pinned ranges' bytes; the experts' not pinned)
+            left_b = file_b;
+            // (a layer's experts that a refused piece left in plain RAM - a layer is one thread's alone)
+            std::vector<std::vector<uint8_t>> unp(c.n_layer);
             std::atomic<int> n_pieced{0};
             auto reg = [&](uintptr_t a, uintptr_t b) {   // one range pinned and kept (false: refused, or over the cap)
                 const size_t sz = b - a;
@@ -11930,8 +13583,10 @@ int main(int argc, char** argv) {
                     const uintptr_t a = edge(k0), b = edge(k1);
                     const bool ok = b > a && !refused && reg(a, b);
                     if (!ok && b > a) refused = true;
+                    if (!ok && unp[l].empty()) unp[l].assign(c.E, 0);
                     if (k0 > e0 && across(k0)) {   // (expert k0 - 1: pinned only where both of its pieces are)
                         Ly.pin_edge[k0 - 1] = 1;
+                        if (!prev && !ok) unp[l][k0 - 1] = 1;   // (in neither: its pages are no pinned piece's)
                         bool both = prev && ok;
 #ifdef _WIN32
                         both = both && own_copy(l, k0 - 1);
@@ -11945,6 +13600,7 @@ int main(int argc, char** argv) {
                         pinned += (size_t) (m1 - k0) * sb;
                     } else {
                         left_b += (size_t) (m1 - k0) * sb;
+                        for (int k = k0; k < m1; ++k) unp[l][k] = 1;
                     }
                     prev = ok;
                 }
@@ -11972,14 +13628,45 @@ int main(int argc, char** argv) {
             for (auto& t : th) t.join();
             if (fails) die("the offload path: the experts the tier does not hold are not mapped for the GPU (IK2_OFF=0 "
                            "runs the cache path)");
-            const bool part = left_b.load() > 0;   // (some of them in plain RAM: the cache path, below)
+            const bool part = left_b.load() > 0;   // (some of them not pinned: the cache path, below)
+            // The experts that a refused pin left in plain RAM (#1378): the files' mapping holds the same bytes, so
+            // they are not held a second time - marked as the tier's are (nopin: copied in from the mapping when they
+            // are picked) and their RAM given back.  Whole pages inside their run only (its first and last may be a
+            // pinned piece's).  IK2_PIN_KEEP_RAM=1: left in RAM, as before
+            size_t back_b = 0;   // (their bytes)
+            const bool give_back = !(getenv("IK2_PIN_KEEP_RAM") && std::atoi(getenv("IK2_PIN_KEEP_RAM")));
+            for (int l = 0; l < c.n_layer && give_back; ++l) {
+                if (unp[l].empty()) continue;
+                Layer& Ly = M.L[l];
+                const uintptr_t blk = (uintptr_t) pin.blocks[l].ptr;
+                for (int e = 0; e < c.E;) {
+                    int e1 = e;
+                    while (e1 < c.E && unp[l][e1]) Ly.nopin[e1++] = 1;
+                    if (e1 == e) {
+                        ++e;
+                        continue;
+                    }
+                    const uintptr_t a = (blk + (size_t) e * Ly.slot_bytes + pg - 1) & ~(uintptr_t) (pg - 1),
+                                    b = (blk + (size_t) e1 * Ly.slot_bytes) & ~(uintptr_t) (pg - 1);
+                    if (b > a) {
+#ifdef _WIN32
+                        VirtualFree((void*) a, b - a, MEM_DECOMMIT);
+#else
+                        ::madvise((void*) a, b - a, MADV_DONTNEED);
+#endif
+                    }
+                    back_b += (size_t) (e1 - e) * Ly.slot_bytes;
+                    e = e1;
+                }
+            }
             double anon = 0;
 #ifdef _WIN32
+            double in_ram = -1;   // (the process's working set: the RAM it holds now)
             {   // (the process's private commit - what it takes of the RAM and the page file)
                 PROCESS_MEMORY_COUNTERS_EX pm{};
                 pm.cb = sizeof pm;
                 if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*) &pm, sizeof pm))
-                    anon = pm.PrivateUsage / 1073741824.0;
+                    anon = pm.PrivateUsage / 1073741824.0, in_ram = pm.WorkingSetSize / 1073741824.0;
             }
             if (!part) {
                 g_offs.htab_d = dalloc<const uint8_t*>(g_offs.htab_h.size());
@@ -12000,8 +13687,13 @@ int main(int argc, char** argv) {
                 // - every expert the tier does not hold copied in when it is picked, by DMA where it is pinned, through
                 // the driver's staging where not.  The last pinned ranges are let go again first, IK2_PIN_ROOM_MB
                 // (1024) of them, so what is pinned later in the load still can be.
-                const char* room_e = getenv("IK2_PIN_ROOM_MB");
-                const size_t room = (size_t) (std::max(0.0, room_e && *room_e ? std::atof(room_e) : 1024.0) * 1048576.0);
+                // (held to the budget: that room was never pinned, nothing to let go)
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                // (held to the budget and a pin refused all the same: the room let go too, a step down - winpin)
+                const size_t room = (size_t) maya::core::winpin::room_to_free(by_budget, refused, pin_budget_room());
+#else
+                const size_t room = by_budget ? 0 : pin_budget_room();
+#endif
                 size_t freed = 0, kept = 0;
                 while (freed < room && !pin.runs.empty()) {
                     cudaHostUnregister(pin.runs.back().first);
@@ -12022,15 +13714,68 @@ int main(int argc, char** argv) {
                     std::printf("recent experts: off for this run - the VRAM tier keeps the smaller size planned with "
                                 "them (IK2_RECENT=0: the whole tier)\n");
 #endif
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                if (two_early_done && g_two.on) {
+                    // (the early split, and Windows would not pin even the rest: the cache path runs on GPU 0 alone, as
+                    //  it does without the early split - the other GPUs' experts come from the files' mapping when
+                    //  picked, as the tier's do; their VRAM stays taken until the engine ends)
+                    for (int p = 0; p < g_n_peer; ++p) g_peer[p].on = false;
+                    g_n_peer = 0;
+                    std::fill(g_held.begin(), g_held.end(), (uint8_t) 0);
+                    std::printf("NOTE maya-ik2: the split: left out for this run - Windows would not pin the experts no "
+                                "GPU holds either; GPU 0 alone (IK2_SPLIT_EARLY=0: the load as before)\n");
+                }
+#endif
                 g_offs.keep = false;
                 g_off_draft = false;
                 off_cache = true;
-                std::printf("NOTE maya-ik2: the system would not lock all the experts the VRAM tier does not hold for the "
-                            "GPU: %.1f of their %.1f GiB pinned, the rest in plain RAM - the cache path copies them in "
-                            "(slower than the offload path; more free RAM pins more)\n", kept / 1073741824.0,
-                            (pinned.load() + left_b.load()) / 1073741824.0);
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                if ((!by_budget || refused) && !(cap_e && *cap_e)) {   // (a refusal under the budget too)
+#else
+                if (!by_budget && !(cap_e && *cap_e)) {
+#endif
+                    // (a pin was refused by the system itself.  On Windows the card then took no allocation at all, of
+                    //  any size, and the load ended in "out of memory" with VRAM free (#1378): said here, with the
+                    //  setting that keeps the pinning under the refusal)
+                    void* q = nullptr;
+                    if (cudaMalloc(&q, (size_t) 1 << 20) != cudaSuccess) {
+                        cudaGetLastError();
+                        char m[400];
+                        std::snprintf(m, sizeof m, "the system refused to lock more RAM for the GPU after %.1f GiB, and "
+                                      "the card takes no allocation after that refusal (not a lack of VRAM) - "
+                                      "IK2_PIN_CAP_GB=%d in the config's \"env\" keeps the pinning under it: the rest of "
+                                      "the experts is then read from the model files (the cache path)",
+                                      (kept + freed) / 1073741824.0,
+                                      (int) std::max(0.0, (kept + freed) / 1073741824.0 - 2.0));
+                        die(m);
+                    }
+                    cudaFree(q);
+                }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                if (by_budget && refused)
+                    std::printf("NOTE maya-ik2: Windows refused a pin under its budget all the same - %.1f GiB of the "
+                                "pinned experts let go again, so what the load pins after them still can be; the card "
+                                "still takes allocations\n", freed / 1073741824.0);
+#endif
+                const double all_gib = (pinned.load() + left_b.load()) / 1073741824.0;
+                if (by_budget)
+                    std::printf("NOTE maya-ik2: of the %.1f GiB of experts the VRAM tier does not hold, %.1f GiB are pinned "
+                                "in RAM - what the system lets this engine pin - and the rest is read from the model files "
+                                "when it is picked: the cache path (slower than the offload path)\n", all_gib,
+                                kept / 1073741824.0);
+                else
+                    std::printf("NOTE maya-ik2: the system would not lock all the experts the VRAM tier does not hold for "
+                                "the GPU: %.1f of their %.1f GiB pinned, the rest %s - the cache path (slower than the "
+                                "offload path; more free RAM pins more)\n", kept / 1073741824.0, all_gib,
+                                back_b ? "read from the model files when it is picked" : "in plain RAM");
                 std::printf("experts: %.1f GiB in RAM, read in %.1f s; the engine's RAM %.1f GiB in all\n",
-                            (pinned.load() + left_b.load()) / 1073741824.0, now() - tp0, anon);
+                            (pinned.load() + left_b.load() - file_b - back_b) / 1073741824.0, now() - tp0, anon);
+#ifdef _WIN32
+                // (the figure above is the commit, which on Windows is more than the RAM held: both said)
+                if (in_ram >= 0)
+                    std::printf("memory: %.1f GiB of RAM held by the engine now (its working set); %.1f GiB is its "
+                                "commit\n", in_ram, anon);
+#endif
             } else {
                 std::printf("experts in pinned memory: %.1f GiB (the %.1f GiB the tier holds not in RAM), read and pinned "
                             "in %.1f s; the engine's RAM %.1f GiB in all\n", pinned.load() / 1073741824.0,
@@ -12052,13 +13797,16 @@ int main(int argc, char** argv) {
                     "failed - IK2_OFF=0 runs the cache path)");
             g_offs.host[l] = (const uint8_t*) dp;
         }
-        auto blocks = [](const Mat& m) { return m.raw || m.q8; };
+        auto blocks = [](const Mat& m) { return m.raw || m.q8 || m.nseg; };
         bool raw = blocks(M.out_w);
         for (const auto& Ly : M.L)
             raw = raw && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
         if (!raw) die("the offload path: a dense matrix is not kept as blocks");
         for (int l = 0; l < c.n_layer; ++l) {
             Layer& Ly = M.L[l];
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+            if (two_early_done) break;   // (made before the early split, above)
+#endif
             Ly.tab_blob = dalloc<const uint8_t*>(c.E);
             for (int r = 0; r < 3; ++r)
                 if (!Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
@@ -12074,7 +13822,7 @@ int main(int argc, char** argv) {
         // (KV streaming: mode A too - the lane is not combined with the streamed visits' copies)
         if (g_kv_streaming && le && *le && std::string(le) != "0")
             std::printf("NOTE IK2_LANE=%s not taken: the CPU lane is off while the KV cache streams (mode A)\n", le);
-#ifdef MAYA_USE_HIP
+#ifdef MAYA_GPU_PORTABLE
         // (AMD: mode A by default - the resident path's scalar expert kernels, the same answers as every expert in
         //  VRAM; lane parity's ik2_exact.h sums are other bits there, so only by hand: IK2_LANE=1 / auto)
         const char* lane_def = "0";
@@ -12142,8 +13890,13 @@ int main(int argc, char** argv) {
         g_off_measure = g_off_measure && g_lane;   // (mode A is this PC's plain decoding anyway: measured as everywhere)
         // two GPUs: GPU 1's experts - a token's launches on both devices one by one (2x V100, 2x 12 GB: 78.7 tok/s,
         // against 73.1 as one CUDA graph across them; IK2_TWO_GRAPH=1: the graph, where every copy is a peer one)
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+        if (g_two.want && !two_early_done) pfx_reserve(M, g_dev[0].W.T_sup);   // (prompts on every GPU: their scratch before the split's room)
+        if (g_two.want && (two_early_done ? g_two.on : two_setup(M, EC, off_value))) {
+#else
         if (g_two.want) pfx_reserve(M, g_dev[0].W.T_sup);   // (prompts on every GPU: their scratch before the split's room)
         if (g_two.want && two_setup(M, EC, off_value)) {
+#endif
             bool peer_all = true;   // (every GPU beside GPU 0: peer copies, no ring)
             for (int p = 0; p < g_n_peer; ++p) peer_all = peer_all && !g_peer[p].mail && g_peer[p].link.all_peer;
             // (IK2_PART: the graph by default - its hand-offs one by one cost more than the parts save; Small on 3x
@@ -12173,6 +13926,9 @@ int main(int argc, char** argv) {
         }
         split_pin_rest(M, EC);   // (split_unpin_plan's experts no GPU took: pinned now, the RAM checked first)
         ahead_setup(M);
+#ifdef MAYA_USE_SYCL
+        hfetch_setup(M);
+#endif
         if (g_two.want) pfx_init(M, EC);
         int n_tier = 0;
         for (int i = 0; i < c.n_layer * c.E; ++i) n_tier += EC.loc[i] >= 0;
@@ -12214,7 +13970,7 @@ int main(int argc, char** argv) {
         hot_init(M, model, off_value);   // (IK2_HOT: after every choice above - the tier then follows the answers)
     }
     if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
-        auto blocks = [](const Mat& m) { return m.raw || m.q8; };   // (kept as the GGUF's blocks, whole or planar)
+        auto blocks = [](const Mat& m) { return m.raw || m.q8 || m.nseg; };   // (kept as the GGUF's blocks: whole, planar or in parts)
         bool all = !EC.pools.empty(), raw = blocks(M.out_w);
         for (const auto& P : EC.pools) all = all && P.n_active >= P.n_layers * c.E;
         for (const auto& Ly : M.L)
@@ -12274,7 +14030,7 @@ int main(int argc, char** argv) {
                 Layer& Ly = M.L[l];
                 const auto& P = EC.pools[EC.layer_pool[l]];
                 std::vector<const uint8_t*> tab(c.E);
-                for (int e = 0; e < c.E; ++e) tab[e] = P.data + (size_t) EC.loc[(size_t) l * c.E + e] * P.slot_bytes;
+                for (int e = 0; e < c.E; ++e) tab[e] = P.at(EC.loc[(size_t) l * c.E + e]);
                 Ly.tab_blob = dalloc<const uint8_t*>(c.E);
                 CU(cudaMemcpy(Ly.tab_blob, tab.data(), (size_t) c.E * sizeof(void*), cudaMemcpyHostToDevice));
                 Ly.tab_h = tab;
@@ -12375,7 +14131,7 @@ int main(int argc, char** argv) {
             for (int vis = 0; vis < (int) M.V.size(); ++vis) {
                 Layer& Ly = bind_visit(M, vis);
                 use_dev(Ly.dev);
-#ifdef MAYA_USE_HIP   // (AMD: on the engine's stream - a plain memset is a device-wide wait there, 192 a request)
+#ifdef MAYA_GPU_PORTABLE   // (AMD: on the engine's stream - a plain memset is a device-wide wait there, 192 a request)
                 CU(cudaMemsetAsync(Ly.h_k, 0, 3 * KD * 4, g_s));
                 CU(cudaMemsetAsync(Ly.h_v, 0, 3 * KD * 4, g_s));
                 CU(cudaMemsetAsync(Ly.h_attn, 0, 3 * C * 4, g_s));
@@ -13057,6 +14813,7 @@ int main(int argc, char** argv) {
                 }
                 const bool geni = cmd == "GENI";
                 if (cmd != "GEN" && !geni) return;
+                lane_tune_break();   // (a request's start)
                 Req r;
                 r.abl = abl::loaded && abl::dflt;   // (--ablate: GEN ablate= overrides)
                 std::string w, ids_s, emb_path;
@@ -13282,6 +15039,9 @@ int main(int argc, char** argv) {
         sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : kBlockMax;
         sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         sctl.use_model = drafter != nullptr, sctl.use_lookup = g_lookup;
+        sctl.conf_on = sctl.conf_on && sctl.adapt && drafter && g_drem.dev < 0 && ik2::draft::gives_conf(drafter);
+        if (const char* lf = getenv("IK2_SPEC_LOG"); lf && *lf) g_spec_log = std::fopen(lf, "a");
+        if (g_spec_log) std::setvbuf(g_spec_log, nullptr, _IOLBF, 0);
         static maya::spec::SuffixDrafter lk;   // (the prompt lookup: a request's tokens so far)
         while (next_line(line)) {
             std::istringstream in(line);
@@ -13304,6 +15064,7 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+            lane_tune_break();   // (a request's start)
             std::vector<int> stops;
             Starts starts;   // (GEN's starts=: the answer's opening, one of these sequences)
             ThinkCut tc;     // (GEN's think_*: the thinking budget, closed in the decode)
@@ -13370,6 +15131,34 @@ int main(int argc, char** argv) {
             const uint64_t kept0 = sctl.kept(), offered0 = sctl.offered();
             uint64_t req_rounds = 0;
             double req_draft_s = 0, req_verify_s = 0;
+            // (the drafter's block in use: its drafts and their probabilities, the position of its anchor, the
+            //  position its next step is at, the seconds it saved so far)
+            struct {
+                bool live = false, judge = false;   // (judge: its balance counts - a plain token's time was known)
+                int P = 0, n = 0, next = -1;
+                int dr[kBlockMax] = {};
+                float cf[kBlockMax] = {};
+                double net = 0;
+            } blk;
+            // (the drafter's context rows of plain tokens: their taps kept and the rows written together before
+            //  the drafter's next block or window - a row alone is some 45 short launches, about 2% of a
+            //  token's time on a Radeon 8065S, which a resting drafter paid at every token)
+            static constexpr int kDefer = 128;
+            static float* def_taps = nullptr;
+            int def_n = 0, def_pos = 0;
+            auto def_flush = [&] {
+                if (!def_n) return;
+                drafter_write_context(drafter, def_taps, kDefer, 0, def_n, def_pos);
+                drafter_set_f_rnn(drafter, def_taps, kDefer, def_n - 1);
+                def_n = 0;
+            };
+            const bool blk_on = g_draft_reuse >= 2 || (g_draft_reuse == 1 && temp <= 0);
+            auto blk_end = [&] {
+                if (blk.live && blk.judge && blk_on) sctl.block_done(blk.net);
+                blk.live = false;
+            };
+            if (g_spec_log) std::fprintf(g_spec_log, "R temp=%g spec=%d conf=%d\n", temp, req_spec ? 1 : 0, sctl.conf_on ? 1 : 0);
+            static bool spec_log_live[2] = {false, false};
             if (req_spec) {
                 lk.reset();
                 lk.append(ids.data(), ids.size());
@@ -13629,26 +15418,97 @@ int main(int argc, char** argv) {
                 // (the step: a plain token, or a window of the drafter's or the prompt lookup's drafts)
                 int B = 1, src = 0;
                 int32_t ld[kBlockMax];
+                int c_dr[kBlockMax];
+                float c_cf[kBlockMax];
+                bool c_given = false, blk_used = false;
+                double c_td = 0;
                 if (req_spec && !starts.on()) {
                     const int room = tc.room(std::min({max_new - i - 1, ctx - (int) hist.size(), req_wmax}));
                     const int k = g_lookup && room >= 2 ? lk.propose(std::min(room, kBlockMax) - 1, ld) : 0;
                     src = sctl.pick(room, k, B);
                     if (src == 1 && !drafter) src = 0, B = 1;
+                    // (the drafter's drafts first, the width from how sure it is of each.  A block of drafts is used to
+                    //  its end (IK2_DRAFT_REUSE=0: a new block every step): where the model took the block's own draft
+                    //  the drafts after it stand; where it took another token the Markov head alone drafts them again
+                    //  after that token - redraft, the block's hidden rows and base logits as they are; and a new
+                    //  block, the drafter's whole step, only where none is left or where one is expected to give more
+                    //  than the rest of this one.  Drafts only: the model judges every token as before)
+                    if (src != 2 && room >= 2 && !sctl.held() && !sctl.calib && sctl.conf_live(temp > 0 ? 1 : 0)) {
+                        const int p = (int) hist.size(), s = temp > 0 ? 1 : 0;
+                        if (g_spec_log && !spec_log_live[s])   // (H position kind judged drafts: the rule by confidence from here)
+                            spec_log_live[s] = true, std::fprintf(g_spec_log, "H %d %d %llu\n", p, s, (unsigned long long) sctl.handed[s]);
+                        const int K = std::min({room, sctl.wmax, kBlockMax}) - 1;
+                        int j0 = 0;
+                        B = 1, src = 0;
+                        if (blk.live && (!blk_on || blk.next != p || p - blk.P >= blk.n)) blk_end();
+                        if (blk.live) {
+                            j0 = p - blk.P;
+                            if (tok != blk.dr[j0 - 1]) {
+                                const double t0 = now();
+                                const bool ok = g_drem.dev < 0 && ik2::draft::redraft(drafter, j0, tok, blk.dr, blk.cf);
+                                c_td = now() - t0, req_draft_s += c_td, blk.net -= c_td;
+                                if (g_spec_log) std::fprintf(g_spec_log, "r %d %d %.2f\n", p, j0, c_td * 1e3);
+                                if (!ok) blk_end();
+                            }
+                        }
+                        double vt = sctl.plain_value();
+                        int Bt = blk.live ? sctl.best_conf(std::min(K, blk.n - j0), blk.cf + j0, s, vt) : 1;
+                        const bool fresh = blk.live ? !sctl.resting() && sctl.fresh_value() > vt : !sctl.conf_skip() && !sctl.trust_skip();
+                        if (fresh) {
+                            blk_end();
+                            def_flush();
+                            SampleCfg sc0;
+                            sc0.temp = temp, sc0.salt = req_salt;
+                            const double t0 = now();
+                            spec_drafts(M, drafter, tok, p, K, sc0, blk.dr, blk.cf, &req_draft_s);
+                            const double td = now() - t0;
+                            c_td += td;
+                            sctl.note_draft(td);
+                            blk.live = true, blk.judge = sctl.plain_meas, blk.P = p, blk.n = K, blk.net = -td, j0 = 0;
+                            Bt = sctl.best_conf(K, blk.cf, s, vt);
+                            sctl.note_fresh(vt);
+                            if (g_spec_log) {
+                                std::fprintf(g_spec_log, "%c %d %.2f |", Bt < 2 ? 'D' : 'F', p, td * 1e3);
+                                for (int j = 0; j < K; ++j) std::fprintf(g_spec_log, " %d:%.4f", blk.dr[j], blk.cf[j]);
+                                std::fprintf(g_spec_log, "\n");
+                            }
+                        }
+                        if (blk.live && Bt >= 2) {
+                            B = Bt, src = 1, c_given = true;
+                            for (int j = 0; j + 1 < B; ++j) c_dr[j] = blk.dr[j0 + j], c_cf[j] = blk.cf[j0 + j];
+                        }
+                        sctl.conf_count(B);
+                        blk_used = blk.live;
+                    }
                 }
                 if (B >= 2) {
+                    def_flush();
                     SampleCfg sc;
                     sc.temp = temp, sc.top_p = top_p, sc.top_k = top_k, sc.rng = &rng, sc.salt = req_salt;
                     std::vector<int> next;
                     const double ts = now();
                     int given[kBlockMax];
                     for (int j = 0; j + 1 < B; ++j) given[j] = ld[j];
-                    spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next, src == 2 ? given : nullptr,
-                              &req_draft_s);
+                    float own_cf[kBlockMax];   // (the rule by position: its drafts' probabilities, for the record)
+                    for (int j = 0; j < kBlockMax; ++j) own_cf[j] = -1.0f;
+                    const double td0 = req_draft_s;
+                    spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next,
+                              src == 2 ? given : c_given ? c_dr : nullptr, &req_draft_s, c_given && src != 2 ? c_cf : nullptr,
+                              own_cf);
                     CU(cudaStreamSynchronize(g_s));
                     const double tw = now() - ts;
                     req_verify_s += tw, ++req_rounds;
-                    if (src == 2) sctl.took_lookup(B, (int) next.size() - 1, tw);
-                    else sctl.took_spec(B, (int) next.size() - 1, tw);
+                    if (g_spec_log) std::fprintf(g_spec_log, "t %.2f %.2f\n", c_td * 1e3, tw * 1e3);
+                    if (src == 2) sctl.took_lookup(B, (int) next.size() - 1, tw), sctl.lam_add((double) next.size(), tw);
+                    else if (c_given) {
+                        sctl.took_conf(B, (int) next.size() - 1, tw, c_td, c_cf, temp > 0 ? 1 : 0);
+                        sctl.trust_add((double) next.size(), tw + c_td);
+                        // (a width's first window of a start or a depth at the width's usual time: it is slow once -
+                        //  nearly twice its usual time on a Radeon 8065S - and would send good text to rest)
+                        blk.net += (double) next.size() * sctl.c_plain - (sctl.seen[B] >= 2 ? tw : std::min(tw, sctl.c[B]));
+                    }
+                    else sctl.took_spec(B, (int) next.size() - 1, tw, req_draft_s - td0, sctl.conf_on ? own_cf : nullptr,
+                                        temp > 0 ? 1 : 0);
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
                         std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
@@ -13662,6 +15522,7 @@ int main(int argc, char** argv) {
                     i += (int) next.size() - 1;
                     if (temp <= 0) greedy_tok = next.back();
                     else pending_sample = next.back();
+                    if (blk_used) blk.next = (int) hist.size();
                     last.clear();
                     cand = false;
                     if (g_cancel) {
@@ -13691,15 +15552,31 @@ int main(int argc, char** argv) {
                     last = std::move(lo);
                 }
                 if (drafter && spec_on) {   // (the drafter's context for the token: its taps, row 0)
-                    drafter_write_context(drafter, g_taps, g_taps_ld, 0, 1, (int) hist.size());
-                    drafter_set_f_rnn(drafter, g_taps, g_taps_ld, 0);
+                    const size_t tc = (size_t) M.c.C;
+                    if (blk_on && req_spec && g_drem.dev < 0 && def_n < kDefer) {
+                        if (!def_taps) def_taps = dalloc<float>((size_t) ik2::draft::kTaps * kDefer * tc);
+                        if (!def_n) def_pos = (int) hist.size();
+                        for (int t = 0; t < ik2::draft::kTaps; ++t)
+                            CU(cudaMemcpyAsync(def_taps + ((size_t) t * kDefer + def_n) * tc, g_taps + (size_t) t * g_taps_ld * tc,
+                                               tc * 4, cudaMemcpyDeviceToDevice, g_s));
+                        ++def_n;
+                    } else {
+                        def_flush();
+                        drafter_write_context(drafter, g_taps, g_taps_ld, 0, 1, (int) hist.size());
+                        drafter_set_f_rnn(drafter, g_taps, g_taps_ld, 0);
+                    }
                 }
                 if (req_spec) {
                     CU(cudaStreamSynchronize(g_s));
                     sctl.took_plain(now() - tp0);
+                    sctl.lam_add(1.0, now() - tp0 + c_td);
+                    if (c_td > 0) sctl.trust_add(1.0, now() - tp0 + c_td);   // (a drafter's step that gave no window)
+                    if (g_spec_log) std::fprintf(g_spec_log, "P %d %d %.2f\n", (int) hist.size(), tok, (now() - tp0) * 1e3);
                 }
                 hist.push_back(tok);
+                if (blk_used) blk.next = (int) hist.size();
             }
+            def_flush();
             if (spec_on && getenv("IK2_STATS"))
                 std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (the lookup's %llu of "
                              "%llu), %llu plain tokens\n", (unsigned long long) (sctl.steps + sctl.l_steps),
@@ -14126,6 +16003,17 @@ int main(int argc, char** argv) {
         if (g_lane)
             std::printf("lane: %.0f / %.0f us an expert as measured (NVFP4 / Q8_0)\n", g_offs.lane->us_expert(0),
                         g_offs.lane->us_expert(1));
+#ifdef MAYA_USE_SYCL
+        if (g_wl.on) {
+            if (g_wl.check) wl_verify(M);
+            std::printf("work lending: %zu experts lent now, %llu copied and %llu given back in all; %.2f s of host time",
+                        g_wl.slots.size(), (unsigned long long) g_wl.n_lent, (unsigned long long) g_wl.n_back, g_wl.t_host);
+            if (g_wl.check)
+                std::printf("; check: %llu compared, %llu differ", (unsigned long long) g_wl.n_checked,
+                            (unsigned long long) g_wl.n_bad);
+            std::printf("\n");
+        }
+#endif
         if (g_lend.on)
             std::printf("kv lending: %zu experts lent now (from position %d up), %llu copied and %llu given back in all; "
                         "lending %.2f s of host time\n", g_lend.slots.size(),
