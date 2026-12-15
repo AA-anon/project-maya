@@ -47,17 +47,17 @@ jobs:
               exit 0
             fi
             echo "$out"
-            if grep -qiE 'workflow|conflict' <<<"$out"; then
+            if grep -qiE 'workflow|conflict|HTTP 409|HTTP 422' <<<"$out"; then
+              echo "The normal route was refused. The safety net takes over."
               break
             fi
             if [ "$tries" -ge 3 ]; then
-              echo "::error::GitHub did not accept the update after 3 tries."
-              exit 1
+              echo "The normal route gave no proper answer in 3 tries. The safety net takes over."
+              break
             fi
             sleep 20
           done
 
-          echo "The normal route was refused. The safety net takes over."
           UPSTREAM=$(gh api "repos/$REPO" --jq '.parent.full_name // empty')
           if [ -z "$UPSTREAM" ]; then
             echo "::error::This repository is no longer a fork, so there is nothing to update from."
