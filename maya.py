@@ -3,7 +3,7 @@
 (CYBER-FROST) on your own GPU(s).  Qwen-3.8-Flash-Next (CYBER-FROST): CUDA from V100 on and HIP, Linux and Windows, pictures too.
 Hy4-Flash: CUDA from V100 on, Linux and Windows, pictures too (Tencent's own Q4_K_M with its MTP drafting: run on
 RTX 30 / A100 and newer, Linux).
-GLM-5.3-Flash: CUDA on Linux and Windows; HIP: gfx1100/gfx1201/gfx1151 (gfx1030: experimental, not
+GLM-5.3-Flash: CUDA on Linux and Windows; HIP: gfx1100/gfx1201/gfx1151 (gfx1030/gfx1031/gfx1200: experimental, not
 validated), Linux and Windows, text only; Metal: experimental, macOS on Apple Silicon, GLM-5.3-Flash only, text only,
 one conversation at a time.  DeepSeek-V4.1-Flash-1017 and MiniMax-M3.1-Flash: CUDA from V100 on, Linux
 and Windows; on HIP too (their GGUFs and their EXL3 quants).
@@ -33,7 +33,7 @@ no tuning step - it balances its own split):
 
   1. checks the PC: NVIDIA GPU(s) of compute capability 7.0+ (6.x, Pascal: experimental), driver, CUDA toolkit (nvcc),
      the C++ compiler (g++; on Windows Visual Studio's Build Tools - 2019/2022 always, 2026 with CUDA 13.2+), CMake,
-     RAM, CPU; HIP checks AMD gfx1100/gfx1201/gfx1151 and ROCm 7 instead
+     RAM, CPU; HIP checks AMD gfx1100/gfx1201/gfx1151 (and experimental gfx1030/gfx1031/gfx1200) and ROCm 7 instead
      (on Windows AMD's ROCm SDK wheels in .venv, offered when they are not there)
   2. asks: which GPUs (one, or several that split the layers), how much context, which model to download (GLM-5.3-Flash ·
      Maya-S, Maya-S24, Maya-M, Maya-M-Derisked or Maya-L; or turboderp's EXL3 quant at 3.05 or 4.05 bits or the
@@ -112,12 +112,12 @@ VALIDATED_CC = 70                                  # ... Volta (V100) and newer 
 SMALL_GPU_SHARE = 0.25                             # choose_gpus: a card under this share of the biggest one's VRAM is left out
 MAX_GPUS = 16                                     # the layer split's parts at most (glm_model.hpp, kMaxParts)
 HIP_ARCHS = ("gfx1100", "gfx1201", "gfx1151")        # Maya also supports Strix Halo (unified memory)
-HIP_ARCHS_UNVALIDATED = ("gfx1030",)               # RDNA 2 (RX 6800 / 6900, Radeon PRO V620 / W6800), experimental: not
-                                                   # validated on a card; no matrix cores, the portable kernels; compiled
-                                                   # only when such a GPU is chosen
-HIP_ARCHS_WAVE64 = ("gfx908", "gfx906", "gfx942", "gfx950")  # CDNA 1 (MI100), Vega 20 (gfx906), CDNA 3 (MI300X / MI325X),
-                                                   # CDNA 4 (MI350X / MI355X): wave64, run through the hip_compat layer's
-                                                   # logical-32-lane half-wavefront warp mapping; experimental
+HIP_ARCHS_UNVALIDATED = ("gfx1030", "gfx1031", "gfx1200")  # RDNA 2 (RX 6700 XT, RX 6800 / 6900, PRO V620 / W6800) and
+                                                   # RDNA 4 (RX 9060 XT), experimental: not validated on a card yet;
+                                                   # compiled only when such a GPU is chosen
+HIP_ARCHS_WAVE64 = ("gfx908", "gfx90a", "gfx906", "gfx942", "gfx950")  # CDNA 1 (MI100), CDNA 2 (MI200 / MI210),
+                                                   # Vega 20 (gfx906), CDNA 3 (MI300X / MI325X), CDNA 4 (MI350X / MI355X): wave64, run
+                                                   # through the hip_compat layer's logical-32-lane half-wavefront warp mapping; experimental
 PY_PACKAGES = list(S.PY_PACKAGES)                  # (pillow: pictures in formats other than JPEG/PNG/BMP/GIF)
 CONTEXTS = [8192, 32768, 65536, 131072]
 DEFAULT_CONTEXT = 32768
@@ -606,6 +606,20 @@ DRAFTS = ("mtp", "dflash2")                        # the setup's drafting choice
 # lane's NUMA memory.  Tensor parallel across pairs of equal GPUs (--tp 2; ./maya.sh --calibrate measures the others),
 # the rest of the experts in RAM.
 DS4 = "DeepSeek-V4.1-Flash-1017"
+DS4_1214 = "DeepSeek-V4.1-Flash-1214"
+DS4_1214_MANIFEST = ROOT / "tools" / "ds4" / "download_1214.json"
+# unsloth's GGUFs of DeepSeek-V4.1-Flash-1214 (download_1214.json's "unsloth": each pinned, its own n-gram table shard
+# left out - Maya's Q6_K tables, drafter and vision tower from Maya's 1214 repo instead, its "side"), in
+# <models>/DeepSeek-V4.1-Flash-1214-GGUF/<variant>.  Their tensor types are those of unsloth's 1017 files layer by layer.
+DS4_1214_UD = {"1214-gguf-q8": "UD-Q8_K_XL", "1214-gguf-q4": "UD-Q4_K_XL", "1214-gguf-iq1_s": "UD-IQ1_S",
+               "1214-gguf-iq1_m": "UD-IQ1_M", "1214-gguf-iq2_xxs": "UD-IQ2_XXS", "1214-gguf-q2_k_xl": "UD-Q2_K_XL",
+               "1214-gguf-iq3_xxs": "UD-IQ3_XXS", "1214-gguf-iq3_s": "UD-IQ3_S", "1214-gguf-q3_k_xl": "UD-Q3_K_XL"}
+DS4_1214_QUANTS = ("1214-maya-xs",) + tuple(DS4_1214_UD)
+# the ones the 1214 list shows, below Maya's Maya-XS: all nine (the owner, 15 Dec 2026 08:24), smallest first - a ladder
+# of sizes by the VRAM + RAM each needs ("memory_gb")
+DS4_1214_UD_LISTED = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl", "1214-gguf-iq3_xxs",
+                      "1214-gguf-iq3_s", "1214-gguf-q3_k_xl", "1214-gguf-q4", "1214-gguf-q8")
+DS4_1214_MODEL_NAME = "deepseek-v4.1-flash-1214"
 DS4_EXE = BUILD / ("maya-ds4.exe" if WIN else "maya-ds4")
 DS4_MANIFEST = ROOT / "tools" / "ds4" / "download.json"
 DS4_PACK_TOOLS = ("tools/ds4/pack.py", "tools/ds4/engram_hash.py", "tools/ds4/st.py", "tools/ds4/chat_template.jinja")
@@ -620,12 +634,13 @@ DS4_MIN_CC = 70                                    # (V100 on: the experts' kern
 # shards + unsloth's MXFP8 shard of the Engram tables in <...-GGUF>/Engram), unsloth's GGUFs before their re-shard.
 DS4_GGUF_MANIFEST = ROOT / "tools" / "ds4" / "download_gguf.json"
 DS4_GGUF_PACK_TOOLS = ("tools/ds4/pack_gguf.py", "tools/ds4/chat_template.jinja")
-DS4_QUANTS = {"gguf-q8": "UD-Q8_K_XL", "gguf-q4": "UD-Q4_K_XL", "maya-s": "Maya-S", "maya-m": "Maya-M", "maya-xs": "Maya-XS",
+DS4_QUANTS = {"gguf-q8": "UD-Q8_K_XL", "gguf-q4": "UD-Q4_K_XL", "1214-maya-xs": "Maya-XS", "maya-s": "Maya-S", "maya-m": "Maya-M", "maya-xs": "Maya-XS",
               "exl3-2.25": "EXL3 2.25bpw", "exl3": "EXL3 2.9bpw", "exl3-3.5": "EXL3 3.5bpw", "abliterated-128g": "Mix-128G",
               "abliterated-256g": "Mix-256G", "gguf-iq1_s": "UD-IQ1_S", "gguf-iq1_m": "UD-IQ1_M",
               "gguf-iq2_xxs": "UD-IQ2_XXS", "gguf-q2_k_xl": "UD-Q2_K_XL", "gguf-iq3_xxs": "UD-IQ3_XXS",
               "gguf-iq3_s": "UD-IQ3_S", "gguf-q3_k_xl": "UD-Q3_K_XL"}
-DS4_MAYA = ("maya-s", "maya-m", "maya-xs")
+DS4_QUANTS.update(DS4_1214_UD)
+DS4_MAYA = ("1214-maya-xs", "maya-s", "maya-m", "maya-xs")
 # unsloth's UD-Q4_K_XL is no longer in the setup's list (the owner, v1.1.34): --ds4-quant gguf-q4 and an install of it
 # work as before; the list shows it only on a PC that has it set up
 DS4_BY_HAND = ("gguf-q4",)
@@ -818,9 +833,11 @@ HY4_TESTED_CONTEXT = 32768                         # (a Maya quant past it: not 
 HY4_Q4_CONTEXTS = [32768, 65536, 131072, 262144]
 HY4_Q4_LONG = [524288, 1048576]
 HY4_Q4_LONG_SHARE = 0.25                           # (the cache in 8-bit rows: at most this share of the smallest GPU's VRAM)
-# (Maya's sizes draft with Tencent's MTP block from a file of its own - download.json's "mtp": the engine rounds its BF16
-#  matrices to Q8_0, HY4_MTP_VRAM of the file's bytes, always in VRAM, and keeps a prompt chunk of rows beside it)
+# (Maya's sizes draft with Tencent's MTP block from a file of its own - download.json's "mtp" / "mtp_q3k": the engine
+#  rounds a BF16 block's matrices to Q8_0, HY4_MTP_VRAM of the file's bytes, while an already-quantized block such as
+#  Q3_K loads at HY4_MTP_QUANT_VRAM of its bytes, always in VRAM, plus a prompt chunk of rows beside it)
 HY4_MTP_VRAM = 0.56
+HY4_MTP_QUANT_VRAM = 1.0
 # (... and where the block does not fit, with the size's DFly2 drafter - its "drafter": its matrices as they are in the
 #  file, beside them its lists and rows, under HY4_DFLY2_EXTRA bytes)
 HY4_DFLY2_EXTRA = 32 << 20
@@ -934,6 +951,25 @@ LING_TOKENIZER_TOOLS = ("tools/strata_tokenizer.py", "tools/ling/chat_template.j
 LING_MANIFEST = ROOT / "tools" / "ling" / "download.json"
 LING_QUANTS = {k: Q.full_name("ling", k) for f, k, _, _ in Q.QUANTS if f == "ling"}   # "maya-s": "Ling-3.2-air-Maya-S" ...
 LING_LOCAL = LINGF.DEFAULT_QUANT                   # a GGUF of the user's own (--model-dir): no table entry
+# Qwen4-35B-A3B (the "qwen4moe" family): unsloth's GGUF quants, read in place by maya-qwen4moe (src/qwen4moe/).  What
+# is the model's own in its setup - the quants, the files and their options, the config's arguments - is
+# tools/qwen4moe_setup.py's; tools/qwen4moe_detect.py tells a Qwen4 GGUF from a Qwen3.8 one (plan 2.3)
+import qwen4moe_setup as Q4S  # noqa: E402  (tools/)
+import qwen4moe_detect as QD  # noqa: E402  (tools/)
+QWEN4 = Q4S.MODEL                                  # "Qwen4-35B-A3B" (its folder, --model's family)
+QWEN4_SHOWN = Q4S.SHOWN
+QWEN4_EXE = BUILD / ("maya-qwen4moe.exe" if WIN else "maya-qwen4moe")
+QWEN4_MIN_CC = 70                                  # (Volta+ preferred; Pascal-only rigs drop to QWEN4_PASCAL_MIN_CC)
+QWEN4_PASCAL_MIN_CC = 60                           # (cmake/qwen4moe.cmake builds dedicated Pascal sm_60/sm_61 kernels)
+
+
+def qwen4_min_cc(found: list) -> int:
+    """Minimum CUDA compute capability for maya-qwen4moe on this machine (#1685):
+    keep QWEN4_MIN_CC (70) whenever any sm_70+ GPU is present so mixed rigs never pull Pascal into their build or
+    GPU picker; allow Pascal (60) on Pascal-only machines where cmake/qwen4moe.cmake builds sm_60/sm_61 kernels."""
+    if any(int(g["arch"]) >= QWEN4_MIN_CC for g in found):
+        return QWEN4_MIN_CC
+    return QWEN4_PASCAL_MIN_CC
 FAMILIES =("glm", "deepseek", "minimax", "qwen", "hy4", "ik2")
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
@@ -945,6 +981,8 @@ def exe_for_target(target: str) -> Path:
         return BUILD / ("maya-glm-helper.exe" if WIN else "maya-glm-helper")
     if target == "maya-ling":
         return BUILD / ("maya-ling.exe" if WIN else "maya-ling")
+    if target == "maya-qwen4moe":
+        return BUILD / ("maya-qwen4moe.exe" if WIN else "maya-qwen4moe")
     return {"maya": EXE, "maya-ds4": DS4_EXE, "maya-mm3": MM3_EXE, "maya-hy4": HY4_EXE, "maya-ik2": IK2_EXE}[target]
 GLM_ARCHS = ("glm5-next", "glm5next")             # llama.cpp's spelling and unsloth's
 
@@ -1071,8 +1109,15 @@ def venv_tool(name: str):
 
 
 def pick_cmake():
-    """CMake 3.24 or newer: the one pip put into .venv first, then the system's."""
-    for c in (venv_tool("cmake"), shutil.which("cmake")):
+    """CMake 3.24 or newer: the one pip put into .venv first, then the system's, then Visual Studio's on Windows."""
+    candidates = [venv_tool("cmake"), shutil.which("cmake")]
+    if WIN:
+        vcvars = S.find_vcvars(cuda=False)
+        if vcvars is not None:
+            vs_cmake = vcvars.parents[3] / "Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"
+            if vs_cmake.is_file():
+                candidates.append(str(vs_cmake))
+    for c in candidates:
         if c and tool_version(c) >= (3, 24):
             return c
     return None
@@ -1149,9 +1194,13 @@ def fix_config_names(cfg: dict) -> bool:
 
 
 def select_build_backend(backend: str) -> None:
-    """Separate build folders and stamps prevent reusing a binary from the other backend."""
-    global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE
-    BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl"}.get(backend, "build")
+    """Separate build folders and stamps prevent reusing a binary from the other backend.  cpu: the Qwen4 engine
+    built without a GPU backend (MAYA_QWEN4MOE_ONLY, compile_engine_qwen4moe_cpu), for a PC with no GPU its GPU build
+    takes - no other engine of Maya is built there."""
+    global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE, QWEN4_EXE
+    BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl", "cpu": "build-cpu"}.get(
+        backend, "build")
+    QWEN4_EXE = BUILD / ("maya-qwen4moe.exe" if WIN else "maya-qwen4moe")
     EXE = BUILD / ("maya-metal" if backend == "metal" else "maya.exe" if WIN else "maya")
     DS4_EXE = BUILD / ("maya-ds4.exe" if WIN else "maya-ds4")
     MM3_EXE = BUILD / ("maya-mm3.exe" if WIN else "maya-mm3")
@@ -1327,6 +1376,47 @@ def rocm_devices_missing(archs) -> list:
     return missing
 
 
+def rocm_tensile_missing(root: Path, archs, libpath: str | None = None) -> tuple[list[str], Path | None]:
+    """Linux: of these GPU architectures, those missing from ROCm's rocBLAS Tensile library directory (matching
+    `src/ik2/ik2_rdna.inc`'s layout: `<arch>/` subdirs or `*<arch>*` files).  Returns `(missing, checked_dir)`.
+    When no rocblas/library directory is found, or the directory does not use per-arch `gfx*` entries, returns
+    `([], None)` so distro/custom layouts are never falsely flagged."""
+    override = (libpath if libpath is not None else os.environ.get("ROCBLAS_TENSILE_LIBPATH") or "").strip()
+    if override:
+        cands = [Path(override)]
+    else:
+        cands = [root / "lib/rocblas/library", root / "lib64/rocblas/library"]
+        if (root / "lib").is_dir():
+            cands += [q / "rocblas/library" for q in sorted((root / "lib").glob("*-linux-gnu"))]
+        cands += [q / "lib/rocblas/library" for q in sorted(root.glob("core-*"))]
+    dirs, seen_dirs = [], set()
+    for d in cands:
+        try:
+            if d.is_dir():
+                r = d.resolve()
+                if r not in seen_dirs:
+                    seen_dirs.add(r)
+                    dirs.append(d)
+        except OSError:
+            continue
+    if not dirs:
+        if override:
+            return list(dict.fromkeys(archs)), Path(override)
+        return [], None
+    present = set()
+    for d in dirs:
+        try:
+            for e in d.iterdir():
+                for m in re.findall(r"gfx[0-9a-f]+", e.name.lower()):
+                    present.add(m)
+        except OSError:
+            continue
+    if not present:
+        return [], None
+    missing = [a for a in dict.fromkeys(archs) if str(a).lower() not in present]
+    return missing, dirs[0]
+
+
 def hip_info(bindir) -> str | None:
     """ROCm's hipInfo (on Windows: lists the GPUs as HIP numbers them, with their architecture)."""
     p = Path(bindir) / "hipInfo.exe" if bindir else None
@@ -1409,7 +1499,86 @@ def vs_2026(vcvars) -> bool:
     return vcvars is not None and any(p.isdigit() and 18 <= int(p) < 1000 for p in PureWindowsPath(str(vcvars)).parts)
 
 
-def check_hip_pc(a, installed=False, text_only=True) -> dict:
+def choose_hip_gpus(a, usable: list, ik2: bool = False, ds4: bool = False) -> list:
+    """Interactive AMD GPU picker when two or more supported AMD GPUs are present and neither --gpu nor --gpus was
+    given.  Discrete GPUs sort ahead of unified-memory APUs (and larger VRAM first); for Inkling 2 Mini (1 GPU on
+    AMD) offers each single card; for Inkling 2 Small (Linux) and multi-GPU families recommends the split pair (or all
+    cards) with single-card choices alongside it."""
+    ordered = sorted(usable, key=lambda g: (hip_unified_memory(g), -float(g.get("vram_gb") or 0), g["index"]))
+    best_one = max(usable, key=lambda g: (float(mem_gb()[0]) if hip_unified_memory(g) else float(g.get("vram_gb") or 0),
+                                          -g["index"]))
+    auto = bool(getattr(a, "yes", False) or getattr(a, "check", False))
+    if ik2:
+        rdna = [g for g in ordered if str(g.get("arch") or "").startswith(IK2F.AMD_ARCHS)]
+        pool = rdna if rdna else ordered
+        if not ik2_small(a) or len(pool) < 2 or WIN:
+            # Inkling 2 Mini on AMD: one GPU (prefer discrete >= 24 GB if resident, else largest memory)
+            rec_one = next((g for g in pool if not hip_unified_memory(g) and float(g.get("vram_gb") or 0) >= 24.0),
+                           best_one if best_one in pool else pool[0])
+            if len(pool) == 1:
+                return [pool[0]]
+            opts = [[g] for g in pool]
+            rec = next((i for i, gs in enumerate(opts) if gs[0]["index"] == rec_one["index"]), 0)
+            labels = [f"{gpu_label(g)} only" for g in pool]
+            intro = [f"{ik2_shown(a)} on AMD runs on one GPU: pick which card to use."]
+            pick = choose("Which GPU?", intro,
+                          [(lab, "recommended" if i == rec else None, None) for i, lab in enumerate(labels)],
+                          rec, auto)
+            return opts[pick]
+        two = pool[:2]
+        opts = [two, [best_one if best_one in pool else pool[0]]]
+        if opts[1][0]["index"] != pool[0]["index"]:
+            opts.append([pool[0]])
+        labels = [
+            f"{gpu_label(two[0])} + {gpu_label(two[1])} together - the second holds the experts the first does not",
+            *(f"{gpu_label(gs[0])} only" for gs in opts[1:]),
+        ]
+        intro = [f"{ik2_shown(a)} on AMD runs on one GPU or splits across two: the first holds the dense weights, "
+                 "the cache and hot experts,",
+                 "the second holds the remaining experts (a discrete card + APU pair runs faster than the APU alone)."]
+        pick = choose("Which GPUs?", intro,
+                      [(lab, "recommended" if i == 0 else None, None) for i, lab in enumerate(labels)],
+                      0, auto)
+        return opts[pick]
+
+    apus = [g for g in usable if hip_unified_memory(g)]
+    if ds4 and apus and len(apus) < len(usable):
+        # DeepSeek beside a discrete card: the unified-memory APU alone is recommended (measured on Sun, Gorgon Halo
+        # + RX 7900 XTX, 15 Dec 2026: Maya-XS decode 38.6 tok/s on Halo alone vs 30.6 tok/s on the [1, 0] split; the
+        # split and discrete-only layouts remain selectable right below it).
+        apu = max(apus, key=lambda g: (float(mem_gb()[0]), -g["index"]))
+        disc = [g for g in ordered if not hip_unified_memory(g)]
+        opts = [[apu], disc[:1] + [apu], [disc[0]]]
+        labels = [f"{gpu_label(apu)} only - the model in its shared memory",
+                  f"{gpu_label(disc[0])} + {gpu_label(apu)} together (layer split)",
+                  f"{gpu_label(disc[0])} only - the experts that do not fit in its VRAM from RAM"]
+        intro = ["DeepSeek runs fastest here on the processor's own GPU, which shares the PC's memory; a layer split "
+                 "with the discrete card or the discrete card alone can also be chosen below."]
+        pick = choose("Which GPUs?", intro,
+                      [(lab, "recommended" if i == 0 else None, None) for i, lab in enumerate(labels)], 0, auto)
+        return opts[pick]
+
+    def label(gs):
+        if len(gs) > 2:
+            return (f"all {len(gs)} together: GPUs " + ", ".join(str(g["index"]) for g in gs) +
+                    f" ({sum(float(g.get('vram_gb') or 0) for g in gs):.0f} GB of VRAM)")
+        if len(gs) == 2:
+            return f"{gpu_label(gs[0])} + {gpu_label(gs[1])} together"
+        return f"{gpu_label(gs[0])} only"
+
+    opts = ([ordered[:MAX_GPUS]] if len(ordered) > 2 else []) + [ordered[:2], [ordered[0]]]
+    if best_one["index"] != ordered[0]["index"]:
+        opts.append([best_one])
+    labels = [label(gs) for gs in opts]
+    intro = ["Maya can run on one AMD GPU, or split the model across multiple AMD GPUs (putting a discrete card first "
+             "and a unified-memory APU second when both are present)."]
+    pick = choose("Which GPUs?", intro,
+                  [(lab, "recommended" if i == 0 else None, None) for i, lab in enumerate(labels)],
+                  0, auto)
+    return opts[pick]
+
+
+def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: bool = False) -> dict:
     """a.gpus_before: the GPUs this model's config ran on - a setup again without --gpu / --gpus keeps them."""
     if not WIN and (not sys.platform.startswith("linux") or S.is_wsl()):
         fail("Maya's HIP backend runs on native Linux or Windows")
@@ -1428,9 +1597,16 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
     for g in found:
         say(f"    {gpu_label(g)} - " + ("can be used" if g in usable else "not supported by Maya's HIP build"))
     if not usable:
+        drm = [] if (WIN or found) else S.amd_drm_cards()
+        if drm:
+            seen = ", ".join(f"{c['name']} ({c['card']}, driver {c['driver'] or 'unknown'})" for c in drm)
+            fail(f"no AMD GPU found in KFD (/sys/class/kfd/kfd/topology/nodes), though /sys/class/drm lists {seen}",
+                 "Maya's Linux AMD path needs the amdgpu kernel driver with KFD enabled (CONFIG_HSA_AMD; in a "
+                 "container, expose /sys/class/kfd and /dev/kfd) - see docs/AMD_MAYA.md")
         fail("no supported AMD GPU found", "this port targets RX 7900 XT / XTX (gfx1100), RX 9070 / AI PRO R9700 "
              "(gfx1201), and Strix Halo / Gorgon Halo, Radeon 8050S / 8060S / 8065S (gfx1151); experimental, not "
-             "validated: RX 6800 / 6900, Radeon PRO V620 / W6800 (gfx1030)")
+             "validated yet: RX 9060 XT (gfx1200), RX 6700 XT (gfx1031), RX 6800 / 6900, Radeon PRO V620 / W6800 "
+             "(gfx1030)")
     if WIN and hipinfo and all(g.get("source") == "registry" for g in found):
         warn(f"ROCm's hipInfo sees no AMD GPU (the list above is Windows'): the engine cannot start until it does - "
              f"update AMD's driver (AMD Software: Adrenalin Edition, https://www.amd.com/en/support), restart, and "
@@ -1456,19 +1632,22 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
                 fail(f"GPU {i} is not a supported AMD card")
         # A mixed pair puts the discrete GPU first and the unified-memory APU last.
         chosen = sorted(picked, key=lambda g: (hip_unified_memory(g), -g["vram_gb"]))
-    else:
-        one = next((g for g in usable if g["index"] == a.gpu), None) if a.gpu is not None else max(
-            usable, key=lambda g: g["vram_gb"])
+    elif a.gpu is not None:
+        one = next((g for g in usable if g["index"] == a.gpu), None)
         if one is None:
             fail(f"GPU {a.gpu} is not a supported AMD card")
         chosen = [one]
+    elif len(usable) >= 2:
+        chosen = choose_hip_gpus(a, usable, ik2=ik2, ds4=ds4)
+    else:
+        chosen = [usable[0]]
     if WIN:
         # no ROCm SDK, or Maya's without the library kernels (rocm-sdk-device-<arch>) for a chosen GPU: offered once,
         # then checked again with ROCm there (its hipInfo numbers the GPUs as HIP does)
         missing = sorted({g["arch"] for g in chosen}) if root is None else rocm_devices_missing(g["arch"] for g in chosen)
         if missing and not installed and (root is None or not getattr(a, "check", False)):   # (--check: says so below)
             install_rocm(a, chosen)
-            return check_hip_pc(a, installed=True)
+            return check_hip_pc(a, installed=True, text_only=text_only, ik2=ik2, ds4=ds4)
         if root is None:
             fail("AMD's ROCm SDK for Windows was not found after its install", f"run {ME} again")
         if missing:
@@ -1504,6 +1683,14 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
             warn("ROCm older than 7 (MAYA_HIP_ALLOW_ROCM6=1): untested, the build or the engine may fail")
         if not shutil.which("c++"):
             fail("a C++ compiler is needed", "Ubuntu/Debian: sudo apt install build-essential")
+        env_lib = parse_env(getattr(a, "env", None) or []).get("ROCBLAS_TENSILE_LIBPATH")
+        missing_tensile, libdir = rocm_tensile_missing(root, [g["arch"] for g in chosen], env_lib)
+        if missing_tensile:
+            pkgs = " ".join(f"amdrocm-blas*-{arch}" for arch in missing_tensile)
+            warn(f"ROCm's rocBLAS Tensile library ({libdir}) has no kernels for {', '.join(missing_tensile)}: "
+                 f"engines that use hipBLAS/rocBLAS will fail at launch on that GPU - install the missing ROCm BLAS "
+                 f"package (e.g. `sudo apt install {pkgs}` or `rocblas`), or set ROCBLAS_TENSILE_LIBPATH to a library "
+                 f"folder that includes {', '.join(missing_tensile)}")
     cpu, avx2, avx512 = S.cpu_info()
     if not avx2:
         # as on CUDA (#32): the CPU expert lane falls back to ggml's own kernels (src/kernels/cpu/expert_layout.cpp)
@@ -1545,9 +1732,16 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
         ok("APU / unified memory: the engine sizes the GPU expert pool from available system RAM")
     unvalidated = sorted({g["arch"] for g in chosen if g["arch"] in HIP_ARCHS_UNVALIDATED})
     if unvalidated:
-        warn(f"{', '.join(unvalidated)} (RDNA 2) is experimental: it builds and has the portable kernels, but Maya has "
-             "not been validated on such a card yet - please report how it goes in an issue "
-             "(https://github.com/mw00/project-maya/issues)")
+        rdna2 = [x for x in unvalidated if x.startswith("gfx10")]
+        rdna4 = [x for x in unvalidated if x.startswith("gfx12")]
+        if rdna2:
+            warn(f"{', '.join(rdna2)} (RDNA 2) is experimental: it builds and has the portable kernels, but Maya has "
+                 "not been validated on such a card yet - please report how it goes in an issue "
+                 "(https://github.com/mw00/project-maya/issues)")
+        if rdna4:
+            warn(f"{', '.join(rdna4)} (RDNA 4) is experimental: it builds with the RDNA 4 kernels, but Maya has "
+                 "not been validated on such a card yet - please report how it goes in an issue "
+                 "(https://github.com/mw00/project-maya/issues)")
     select_build_backend("hip")
     return {"backend": "hip", "gpus": chosen, "archs": sorted({g["arch"] for g in chosen}), "rocm": str(root),
             "amd_found": usable,                       # (the build's archs: every installed model's GPUs - hip_archs_in_use)
@@ -1568,9 +1762,26 @@ INTEL_RUNTIME_ENV = {"ONEAPI_DEVICE_SELECTOR": "level_zero:gpu", "SYCL_CACHE_PER
 INTEL_GLM_DISK_SPARE_GB = 60                       # (kept free beside a download's files)
 INTEL_GLM_HELD = "maya (Intel): the model is held:"   # (the engine's start line: GiB in VRAM / in RAM / read from the drive)
 INTEL_GLM_QUESTION = "What is 2 + 2? Answer with the number only."   # (a setup's first start asks it once)
-INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, and {INTEL_GLM_SHOWN} and {Q.shown('hy4', 'maya-xs')} "
-                     f"as experiments, only for now (a discrete Arc card, one GPU, text only): set it up with --model "
-                     f"{IK2_MODEL_NAME}, --model {INTEL_GLM_ID} or --model {Q.setup_id('hy4', 'maya-xs')}")
+INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, {QWEN4_SHOWN}, and {INTEL_GLM_SHOWN}, "
+                     f"{Q.shown('hy4', 'maya-xs')} and {Q.SHOWN['deepseek']} Maya-XS as experiments, only for now (a "
+                     f"discrete Arc card, one GPU): set it up with --model {IK2_MODEL_NAME}, --model "
+                     f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}, --model {INTEL_GLM_ID}, --model {Q.setup_id('hy4', 'maya-xs')} "
+                     f"or --model {Q.setup_id('deepseek', '1214-maya-xs')}")
+# DeepSeek-V4.1-Flash on Intel (maya-ds4's SYCL build): the quant Maya's team has run as a whole model on an Arc card
+# (a B580 12 GB, Windows and WSL2) - the 1214 GGUF Maya-XS.  The EXL3 kernels pass their tests there, but no whole EXL3
+# model has been run yet; the 1017 GGUFs neither.  Other quants: an NVIDIA or AMD GPU for now.
+INTEL_DS4_QUANTS = ("1214-maya-xs",)
+INTEL_DS4_AOT_BUILD = "40 minutes"          # (Linux / WSL2: maya-ds4 built ahead of time for the card - a B580 PC)
+INTEL_DS4_FIRST_START = "about 15 minutes"   # (the driver compiling maya-ds4's kernels at its first answer: a B580)
+# (maya-ds4's watchdog on Intel: the first answer after a build waits for that compile, longer than its 600 s)
+INTEL_DS4_WATCHDOG_S = 2400
+
+
+def intel_runs(a, family: str) -> bool:
+    """What the Intel backend sets up: Inkling 2 Mini, Qwen4-35B-A3B (text only, no drafting there yet: plan D3),
+    and GLM-5.3-Flash Maya-XS, Hy4-Flash's Maya sizes and DeepSeek-V4.1-Flash (INTEL_DS4_QUANTS) as experiments."""
+    return (family == "ik2" and not ik2_small(a)) or family in ("qwen4moe", "hy4", "deepseek") or \
+        intel_glm_asked(a, family)
 
 
 def intel_glm_asked(a, family: str) -> bool:
@@ -1593,16 +1804,38 @@ def intel_model_dir(a) -> Path | None:
 
 
 def choose_intel_model(a, prev: dict) -> str:
-    """The Intel backend's model question: Inkling 2 Mini first (the default, and --yes's answer, as before), then
-    GLM-5.3-Flash Maya-XS (experimental there; the default where it was set up before)."""
+    """The Intel backend's model question: Inkling 2 Mini first (the default, and --yes's answer), then GLM-5.3-Flash
+    Maya-XS (experimental there; the default where it was set up before), then Qwen4-35B-A3B (its setup compiles
+    maya-qwen4moe with the SYCL backend)."""
     rows = [(IK2_SHOWN, None, "On a discrete Arc card: text only, one conversation at a time."),
             (INTEL_GLM_SHOWN, "experimental on Intel",
              f"{MODELS[INTEL_GLM_QUANT]['download_gb']:.0f} GB of files. What does not fit in the card's VRAM and "
              "this PC's RAM is read from the drive, so it starts on any PC with the disk space - slower with less "
              "RAM. Text only, one conversation at a time, no drafting yet.")]
     was_glm = intel_glm_cfg(prev)
-    pick = choose("Model?", ["Which model to set up on this Intel Arc card:"], rows, 1 if was_glm else 0, a.yes)
-    return INTEL_GLM_QUANT if pick == 1 else IK2
+    picks = [IK2, INTEL_GLM_QUANT]
+    if "sycl" in Q4S.ENGINE_BACKENDS:                  # (Qwen4-35B-A3B: its row once maya-qwen4moe computes on Intel;
+        rows.append((QWEN4_SHOWN, None, "On a discrete Arc card: text only, one conversation at a time, no drafting "
+                     "yet; the experts that do not fit in VRAM are kept in RAM."))   # --model qwen4-... before that)
+        picks.append(QWEN4)
+    was = 1 if was_glm else 2 if len(picks) > 2 and config_family(prev) == "qwen4moe" else 0
+    # (DeepSeek-V4.1-Flash Maya-XS: experimental on Intel, last - its files are the largest by far)
+    rows.append((f"{Q.SHOWN['deepseek']} Maya-XS", "experimental on Intel",
+                 "about 280 GB of files (the model and its n-gram tables). The experts that do not fit in the card's "
+                 "VRAM and this PC's RAM are read from the drive (an NVMe SSD), so it starts with 64 GB of RAM - "
+                 "slower with less. One conversation at a time."))
+    picks.append(DS4)
+    q4man = Q4S.load_manifest()
+    if QWEN4 in picks and any(n in Q4S.FITQ_QUANTS for n in Q4S.listed(q4man)):   # (its FITQ quant offered: Qwen4
+        i = picks.index(QWEN4)                                                     #  first, as on every other PC)
+        runs = qwen4_fitq_runs_here(q4man, prev)
+        row = rows.pop(i)
+        rows.insert(0, (row[0], "recommended" if runs else row[1], row[2]))
+        picks.insert(0, picks.pop(i))
+        was = 0 if config_family(prev) == "qwen4moe" or (runs and not prev) else 2 if was_glm else 1
+    if config_family(prev) == "deepseek" and DS4 in picks:
+        was = picks.index(DS4)
+    return picks[choose("Model?", ["Which model to set up on this Intel Arc card:"], rows, was, a.yes)]
 
 
 INTEL_GLM_WSL_KEEP_GB = 8      # (RAM left to Windows in the WSL2 memory line's suggestion)
@@ -1863,6 +2096,7 @@ def intel_glm_ask(port: int, key: str, wait_s: float, pause_s: float = 3.0, host
 INTEL_ONEAPI_LINE = "2026.2"   # (the oneAPI line Maya's Intel engine is tested with: compiler 2026.2.1, oneMKL 2026.2.0)
 INTEL_ONEAPI_PAGE = "https://www.intel.com/content/www/us/en/developer/tools/oneapi/base-toolkit-download.html"
 INTEL_ONEMKL_APT = f"intel-oneapi-mkl-sycl-devel-{INTEL_ONEAPI_LINE}"
+INTEL_OCLOC_APT = "intel-ocloc"
 ONEMKL_HOW = ((f"Intel's oneAPI installer (the file the compiler came from, {INTEL_ONEAPI_PAGE}): Modify > add "
                "'Intel oneAPI Math Kernel Library' (component intel.oneapi.win.mkl.devel), no new download") if WIN else
               f"sudo apt-get install --no-install-recommends {INTEL_ONEMKL_APT}   (Intel's apt repository, the one "
@@ -1873,7 +2107,7 @@ ONEAPI_HINT = ("Intel's oneAPI DPC++/C++ compiler is needed to compile the Intel
                 "DPC++/C++ Compiler' and 'Intel oneAPI Math Kernel Library' - one download for both)" if WIN else
                 f"from Intel's apt / dnf repository ({INTEL_ONEAPI_PAGE}): sudo apt-get install "
                 f"--no-install-recommends intel-oneapi-compiler-dpcpp-cpp-{INTEL_ONEAPI_LINE} {INTEL_ONEMKL_APT} - "
-                "with the GPU's runtime: intel-opencl-icd, libze-intel-gpu1, libze1"))
+                f"with the GPU's runtime: intel-opencl-icd, libze-intel-gpu1, libze1, {INTEL_OCLOC_APT}"))
 
 
 def intel_onemkl(env: dict) -> str | None:
@@ -1917,7 +2151,102 @@ def offer_intel_onemkl(pc: dict) -> bool:
         return False
 
 
-def check_intel_pc(a, glm: bool = False) -> dict:
+def intel_ocloc(env: dict) -> str | None:
+    """Intel's offline GPU compiler (ocloc) for ahead-of-time Arc kernels on Linux (bundled with oneAPI on Windows)."""
+    return shutil.which("ocloc", path=env.get("PATH"))
+
+
+def intel_ds4_aot_target(pc: dict) -> str | None:
+    """maya-ds4's ahead-of-time Arc target for the PC's card (-fsycl-targets name), or None when it is not known.  On
+    Linux / WSL2 maya-ds4 is built ahead of time: there the driver's own compile at run time gave wrong results in the
+    first call of each kernel it compiled (Intel's runtime 26.40 under WSL2, ds4_gguf_test)."""
+    name = ((pc.get("gpus") or [{}])[0].get("name") or "")
+    did = re.search(r"\b(?:0x)?([0-9a-f]{4})\)?\]?\s*$", name, re.I)   # (Linux's own names: "Intel Arc (..., e20b)")
+    did = did.group(1).lower() if did else ""
+    if re.search(r"Arc\S*\s+B\d{3}", name) or did.startswith("e2"):
+        return "intel_gpu_bmg_g21"
+    if did in ("56a0", "56a1", "56a2", "5690", "5691", "5692"):
+        return "intel_gpu_acm_g10"
+    if did in ("56a5", "56a6", "5693", "5694"):
+        return "intel_gpu_acm_g11"
+    if re.search(r"Arc\S*\s+B\d{3}", name):
+        return "intel_gpu_bmg_g21"
+    if re.search(r"Arc\S*\s+A(7\d\d|5\d\d)", name):
+        return "intel_gpu_acm_g10"
+    if re.search(r"Arc\S*\s+A3\d\d", name):
+        return "intel_gpu_acm_g11"
+    return None
+
+
+def offer_intel_ocloc(pc: dict) -> bool:
+    """Linux without intel-ocloc: explain that the engine falls back to spir64 (JIT) without ahead-of-time Arc XMX
+    kernels, and offer to install intel-ocloc when apt has it interactively (same policy as offer_intel_onemkl)."""
+    if WIN:
+        return False
+    warn("Intel's offline GPU compiler (ocloc) is not installed: building portable spir64 (JIT) kernels without "
+         "ahead-of-time Arc XMX targets - long prompts will be slower")
+    say(f"      to add it (optional; then run {ME} --setup again, the engine is compiled once more): "
+        f"sudo apt-get install --no-install-recommends {INTEL_OCLOC_APT}   (Intel's GPU repository)")
+    try:
+        apt = shutil.which("apt-get")
+        if not apt or pc.get("yes") or not sys.stdin.isatty():
+            return False
+        pol = S.out(["apt-cache", "policy", INTEL_OCLOC_APT])
+        if "Candidate: (none)" in pol or INTEL_OCLOC_APT not in pol:
+            return False
+        if S.ask(f"  Install {INTEL_OCLOC_APT} now with apt (asks for the sudo password)? (y/n)",
+                 ["y", "n"], "n", False) != "y":
+            return False
+        cmd = ([] if os.geteuid() == 0 else ["sudo"]) + [apt, "install", "-y", "--no-install-recommends",
+                                                         INTEL_OCLOC_APT]
+        if subprocess.run(cmd).returncode != 0:
+            warn(f"{INTEL_OCLOC_APT}'s install did not finish - building spir64 (JIT) without it")
+            return False
+        return True
+    except Exception as e:
+        warn(f"{INTEL_OCLOC_APT}'s install was not tried ({e}) - building spir64 (JIT) without it")
+        return False
+
+
+INTEL_DS4_LINUX_RUNTIME = 26   # (Intel's GPU runtime under Linux / WSL2 that maya-ds4 is run with: 26.x, Intel's PPA)
+
+
+def intel_linux_runtime() -> str | None:
+    """The installed version of Intel's GPU runtime on Linux / WSL2 (the libze-intel-gpu1 package: "26.40.40196.15-..."),
+    or None when it cannot be read (no dpkg-query, not installed)."""
+    try:
+        v = subprocess.run(["dpkg-query", "-W", "-f", "${Version}", "libze-intel-gpu1"], capture_output=True,
+                           text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return v.stdout.strip() or None if v.returncode == 0 else None
+
+
+def intel_ds4_runtime_ok() -> None:
+    """DeepSeek-V4.1-Flash on Intel under Linux / WSL2: Intel's current GPU runtime (26.x) is needed.  Under WSL2 the
+    older runtime (25.18, Intel's own repository's newest for Ubuntu 24.04) reset the card in the first answer; the
+    26.x runtime (Intel's PPA) runs maya-ds4 built ahead of time for the card (compile_engine_intel).  Refused in
+    words when it is older; said once when it cannot be read."""
+    if WIN:
+        return
+    v = intel_linux_runtime()
+    how = ("sudo add-apt-repository ppa:kobuk-team/intel-graphics && sudo apt-get install libze-intel-gpu1 libze1 "
+           f"intel-opencl-icd {INTEL_OCLOC_APT}   (Intel's GPU packages for Ubuntu 24.04 and later)")
+    if v is None:
+        warn(f"{Q.SHOWN['deepseek']} on Intel needs Intel's GPU runtime {INTEL_DS4_LINUX_RUNTIME}.x or newer, and its "
+             f"version could not be read here (dpkg-query libze-intel-gpu1) - if the setup or the first answer fails: {how}")
+        return
+    try:
+        major = int(v.split(".")[0])
+    except ValueError:
+        major = 0
+    if major < INTEL_DS4_LINUX_RUNTIME:
+        fail(f"{Q.SHOWN['deepseek']} on Intel under " + ("WSL2" if S.is_wsl() else "Linux") +
+             f" needs Intel's GPU runtime {INTEL_DS4_LINUX_RUNTIME}.x or newer; this PC has {v} (with it the card reset "
+             "in Maya's tests)", how)
+
+
+def check_intel_pc(a, glm: bool = False, what: str = "text only, one conversation at a time") -> dict:
     """The Intel backend's PC check: a discrete Arc card (S.intel_verdict: a processor's own Intel GPU is refused in
     words), one GPU, Intel's oneAPI DPC++ compiler (icx / icpx), on Windows Visual Studio's Build Tools, the RAM the
     experts outside the VRAM are kept in.  Nothing asks nvidia-smi.  glm (GLM-5.3-Flash there): the RAM is only said
@@ -1944,7 +2273,7 @@ def check_intel_pc(a, glm: bool = False) -> dict:
             fail(f"--gpu {a.gpu} is not a discrete Arc card Maya can use",
                  "the cards that can be used: " + ", ".join(gpu_label(g) for g in usable))
     ok(f"using {gpu_label(chosen)}" + (f", driver {chosen['driver']}" if chosen.get("driver") else "") +
-       "; experimental Intel backend: text only, one conversation at a time")
+       f"; experimental Intel backend: {what}")
     vcvars = S.find_vcvars(cuda=False) if WIN else None
     if WIN and vcvars is None:
         fail("Visual Studio Build Tools (2022 or 2026) are needed: Intel's compiler uses their headers and linker",
@@ -2003,10 +2332,38 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
         mkl = intel_onemkl(env)
     if mkl:
         ok(f"oneMKL: {mkl} (prompts are read through it)")
+    ocloc = None
+    if not WIN and target == "maya-qwen4moe":
+        ocloc = intel_ocloc(env)
+        if not ocloc and not soft and offer_intel_ocloc(pc):
+            ocloc = intel_ocloc(env)
+        if ocloc:
+            ok(f"ocloc: {ocloc} (ahead-of-time Arc GPU kernels)")
+    aot = None
+    if target == "maya-ds4":
+        conf += ["-DMAYA_DS4_SYCL_TARGETS="]       # (Windows: the driver compiles at the first answer, as tested)
+        if not WIN:   # (Linux / WSL2: ahead of time - the driver's run-time compile is not trusted there, see above)
+            aot = intel_ds4_aot_target(pc)
+            ocloc = intel_ocloc(env) or (offer_intel_ocloc(pc) and intel_ocloc(env))
+            if aot is None:
+                fail(f"{gpu_label(pc['gpus'][0])}: Maya does not know this Arc card's chip for {Q.SHOWN['deepseek']} "
+                     "under Linux / WSL2 yet", "set it up from Windows, or tell us the card's name in an issue")
+            if not ocloc:
+                fail(f"{Q.SHOWN['deepseek']} on Intel under Linux / WSL2 is built ahead of time for the card and needs "
+                     "Intel's offline GPU compiler (ocloc)",
+                     f"sudo apt-get install --no-install-recommends {INTEL_OCLOC_APT}   then {ME} --setup again")
+            conf[-1] = f"-DMAYA_DS4_SYCL_TARGETS=spir64,{aot}"
+            ok(f"ocloc: {ocloc} (maya-ds4's kernels compiled ahead of time for {aot})")
     jobs = max(1, min(8, (os.cpu_count() or 4) // 2))
     if target == "maya":   # (the GLM engine: a longer build, and a longer first start)
         say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name} ... the first build takes about 7 minutes.")
         say("  The first start then prepares the card's programs for about 1.5 minutes, once.")
+    elif target == "maya-ds4" and aot:   # (ahead of time: a longer build, no compile at the first answer)
+        say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name}, ahead of time for this card ... the first "
+            f"build takes about {INTEL_DS4_AOT_BUILD}.")
+    elif target == "maya-ds4":   # (DeepSeek's engine: the GLM engine's Intel kernels with it - INTEL_DS4_FIRST_START)
+        say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name} ... the first build takes about 10 minutes.")
+        say(f"  The first start then prepares the card's programs for {INTEL_DS4_FIRST_START}, once.")
     else:
         say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name} ... (some minutes; the GPU's own compile of "
             "the kernels happens once more at the first start, " +
@@ -2015,6 +2372,8 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
     # (-U: oneMKL is looked for anew at every configure - a folder kept from an earlier build may have moved or
     #  gone with an update of oneAPI, and the build would stop at a library that is no longer there)
     conf += ["-UMAYA_MKL_*"]
+    if not WIN:
+        conf += ["-UQ4_SYCL_TARGETS"]
     bad = cmake_steps(conf + [f"-DMAYA_SYCL_ONEMKL={'ON' if mkl else 'OFF'}"], build, env, "build-maya-intel.bat",
                       vcvars=vcvars)
     if bad and mkl:
@@ -2041,11 +2400,14 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
     # (the Intel backend's other engine, compiled from this same source before and still there: kept in the stamp,
     #  so a start of its model does not compile it again - the two share one stamp)
     was = read_json(STAMP)
-    others = [t for t in (was.get("targets") or []) if t != target and t in ("maya", "maya-ik2", "maya-hy4")
+    others = [t for t in (was.get("targets") or []) if t != target
+              and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe", "maya-ds4")
               and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists()]
     meta = {"backend": "intel", "src": src, "oneapi": one["root"], "compiler": str(comp), "llama": str(llama),
             "gpu_ids": [g["index"] for g in pc.get("gpus") or []], "lib_dirs": libs or one["lib_dirs"],
             "date": time.strftime("%Y-%m-%d %H:%M"), "targets": others + [target], "onemkl": bool(mkl)}
+    if not WIN and target == "maya-qwen4moe":
+        meta["ocloc"] = bool(ocloc)
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
     ok(f"engine compiled: {exe_for_target(target)}" + (" (with oneMKL)" if mkl else " (Maya's own kernels, no oneMKL)"))
     return meta
@@ -2266,14 +2628,53 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "", before=None) -
         return best
     opts = ([best[:MAX_GPUS]] if len(best) > 2 else []) + [best[:2], best[:1]]
     rec, default = 0, 0                                # (the recommended answer, and the one Enter / --yes takes)
+    if family == "qwen4moe":
+        # When a specific quant or model folder is named up front, pick one GPU if it fits resident there, else the
+        # smallest multi-GPU set that fits it resident (or all cards when hybrid across them, e.g. 2x 12 GB + Q4_K_XL).
+        q_name, own_gb = None, None
+        q_arg = getattr(a, "qwen4moe_quant", None)
+        if q_arg:
+            q_name = Q4S.name_of(q_arg)
+        else:
+            given = getattr(a, "model_dir", None) or getattr(a, "gguf_dir", None)
+            if given:
+                gd = Path(given).expanduser()
+                gd = gd.parent if gd.is_file() else gd
+                if gd.is_dir():
+                    q_name = Q4S.find_quant(Q4S.load_manifest(), gd)
+                    if not q_name:
+                        own_gb = sum(f.stat().st_size for f in gd.glob("*.gguf")
+                                     if not f.name.startswith("mmproj-")) / 1e9 or None
+        if q_name:
+            ram_gb = mem_gb()[0]
+            ctx_h = getattr(a, "context", None) or Q4S.DEFAULT_CONTEXT
+            kv_h = Q4S.kv_of(getattr(a, "qwen4moe_kv", None))
+            # Check smallest option first: [best[:1]], [best[:2]], [best[:MAX_GPUS]].
+            picked_i = None
+            for i in range(len(opts) - 1, -1, -1):
+                v = Q4S.fit_verdict(q_name, [g["vram_gb"] for g in opts[i]], ram_gb, ctx_h, kv_h, ram_total_gb=ram_gb)
+                if v.get("mode") == "gpu":
+                    picked_i = i
+                    break
+            rec = default = 0 if picked_i is None else picked_i
+        elif own_gb is not None:
+            picked_i = None
+            for i in range(len(opts) - 1, -1, -1):
+                if own_gb <= sum(max(g["vram_gb"] - 2.0, 0.0) for g in opts[i]):
+                    picked_i = i
+                    break
+            rec = default = 0 if picked_i is None else picked_i
     if kept_gs:
         at = next((i for i, gs in enumerate(opts) if [g["index"] for g in gs] == kept), None)
         if at is None:                                 # (another set: offered first, the recommended one after it)
             opts.insert(0, kept_gs)
-            at, rec = 0, 1
+            at, rec = 0, rec + 1
         default = at
     labels = [label(gs) + (" - as set up before" if kept_gs and i == default else "") for i, gs in enumerate(opts)]
-    intro = (["MiniMax-M3.1-Flash runs best on all of them: the GPUs share the layers (or split them in groups where",
+    intro = (["Qwen4-35B-A3B can run on one GPU, or split its layers across several cards when the model does not fit",
+              "one card: each card holds its own layers and KV cache, and long prompts pipeline across them."]
+             if family == "qwen4moe" else
+             ["MiniMax-M3.1-Flash runs best on all of them: the GPUs share the layers (or split them in groups where",
               "that measures faster), and the more VRAM, the fewer experts the CPU computes."]
              if family == "minimax" else
              [f"{HY4} runs best on all of them: the largest group of equal GPUs shares every layer (tensor parallel),",
@@ -2328,15 +2729,22 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
             return check_intel_pc(a, glm=True)
         if hy4:                                        # (Hy4-Flash's Maya sizes: experimental there, text only)
             return check_intel_pc(a, glm=True)
-        if not ik2 or ik2_small(a):
+        if ds4:                                        # (DeepSeek-V4.1-Flash: experimental there, Windows only; the RAM
+            intel_ds4_runtime_ok()                        #  only said - what does not fit is read from the drive)
+            return check_intel_pc(a, glm=True, what="pictures too, one conversation at a time")
+        if not intel_runs(a, family):
             fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
-        return check_intel_pc(a)
+        # (Qwen4-35B-A3B: the RAM only said, as for GLM - what it means is its setup's fit line)
+        return check_intel_pc(a, glm=True) if family == "qwen4moe" else check_intel_pc(a)
     if a.backend == "hip":
-        # (Inkling 2, Ling: pictures on AMD too)
-        return check_hip_pc(a, text_only=not (mm3 or hy4 or ik2 or family == "ling"))
+        # (Inkling 2, Ling, Qwen4: pictures on AMD too)
+        if ik2:
+            return check_hip_pc(a, text_only=False, ik2=True)
+        return check_hip_pc(a, text_only=not (mm3 or hy4 or family in ("ling", "qwen4moe")),
+                            **({"ds4": True} if family == "deepseek" else {}))   # (other families: the call as before)
     if a.backend == "metal":
         if family != "glm":
-            fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or QWEN_SHOWN})",
+            fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == 'qwen4moe' and QWEN4_SHOWN or QWEN_SHOWN})",
                  (f"{MM3} has an experimental Metal engine (maya-metal-mm3) that you build and start by hand: "
                   "see docs/METAL.md; " if mm3 else "")
                  + "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
@@ -2349,13 +2757,52 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     if not (WIN or sys.platform.startswith("linux")):
         fail("Project Maya runs on Linux and Windows (and on Apple Silicon: --backend metal)",
              "the engine needs an NVIDIA GPU and CUDA")
-    min_cc = ((DS4_GGUF_MIN_CC if gguf else DS4_MIN_CC) if ds4 else (MM3_GGUF_MIN_CC if gguf else mm3_min_cc()) if mm3
-              else QWEN_MIN_CC if family == "qwen" else HY4_MIN_CC if hy4 else IK2_MIN_CC if ik2 else MIN_CC)
     if S.is_wsl():
         warn("this is WSL2, which Maya does not support: WSL2's driver pins only about 1 GB of "
              "RAM for the GPU, and Maya's RAM tier pins tens of GB. Use a native Linux install.")
     found = S.gpus()
+    min_cc = ((DS4_GGUF_MIN_CC if gguf else DS4_MIN_CC) if ds4 else (MM3_GGUF_MIN_CC if gguf else mm3_min_cc()) if mm3
+              else QWEN_MIN_CC if family == "qwen" else qwen4_min_cc(found) if family == "qwen4moe" else HY4_MIN_CC if hy4
+              else IK2_MIN_CC if ik2 else MIN_CC)
+    if family == "qwen4moe":                           # (maya-qwen4moe computes on the CPU too: a PC with no GPU its
+        usable = [g for g in found if int(g["arch"]) >= min_cc]   #  build takes runs it there, slower, not refused)
+        if not usable:
+            warn(f"{QWEN4_SHOWN} computes on this PC's CPU, slower" + (
+                ": its " + " / ".join(gpu_label(g) for g in found) + f" is older than compute capability "
+                f"{min_cc / 10:.1f}, which the engine's GPU kernels start at" if found else
+                ": no NVIDIA GPU was found (nvidia-smi did not answer), and no AMD or Intel GPU the engine runs on"))
+            select_build_backend("cpu")                 # (build-cpu/, the engine and no other target)
+            return {"backend": "cpu", "gpus": []}
     if not found:
+        try:
+            amd = S.amd_gpus(installed_hip_info()) if WIN else S.amd_gpus()
+        except Exception:  # noqa: BLE001 - best-effort diagnostic only
+            amd = []
+        takes = HIP_ARCHS + HIP_ARCHS_UNVALIDATED + HIP_ARCHS_WAVE64
+        usable_amd = [g for g in amd if g["arch"] in takes]
+        if usable_amd:
+            seen = ", ".join(gpu_label(g) for g in usable_amd)
+            fail(f"no NVIDIA GPU found (nvidia-smi did not answer), but a supported AMD GPU is present: {seen}",
+                 f"run {ME} --backend hip --setup to use your AMD GPU (or install the NVIDIA driver if you have an NVIDIA card)")
+        if amd:
+            seen = ", ".join(gpu_label(g) for g in amd)
+            fail(f"no NVIDIA GPU found (nvidia-smi did not answer), and {seen} is not supported by Maya's HIP build",
+                 "supported AMD GPUs: RX 7900 XT / XTX (gfx1100), RX 9070 / AI PRO R9700 (gfx1201), Strix Halo / "
+                 "Gorgon Halo (gfx1151), experimental RX 9060 XT (gfx1200), RX 6700 XT (gfx1031), RX 6800 / 6900 / "
+                 "PRO V620 / W6800 (gfx1030) and Instinct / Vega 20 (gfx906/gfx908/gfx942/gfx950) - see "
+                 "docs/AMD_MAYA.md; if you have an NVIDIA GPU, install the "
+                 f"NVIDIA driver, restart, and run {ME} again")
+        try:
+            drm = [] if WIN else S.amd_drm_cards()
+        except Exception:  # noqa: BLE001 - best-effort diagnostic only
+            drm = []
+        if drm:
+            seen = ", ".join(f"{c['name']} ({c['card']}, driver {c['driver'] or 'unknown'})" for c in drm)
+            fail(f"no NVIDIA GPU found (nvidia-smi did not answer); found AMD GPU in /sys/class/drm ({seen}), but KFD "
+                 "(/sys/class/kfd/kfd/topology/nodes) has no GPU node",
+                 "Maya's Linux AMD path needs the amdgpu kernel driver with KFD enabled (CONFIG_HSA_AMD; in a "
+                 "container, expose /sys/class/kfd and /dev/kfd) - see docs/AMD_MAYA.md; if you have an NVIDIA GPU, "
+                 f"install the NVIDIA driver, restart, and run {ME} again")
         fail("no NVIDIA GPU found (nvidia-smi did not answer)",
              ("install the NVIDIA driver (https://www.nvidia.com/drivers)" if WIN else
               "install the NVIDIA driver (Ubuntu: sudo ubuntu-drivers install)") + f", restart, and run {ME} again")
@@ -2386,7 +2833,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     elif any(g.get("unified_memory") for g in chosen):
         say("  the GPU's memory is the system's RAM: the engine fills it with the most-used experts and leaves the "
             "rest to the RAM tier and the SSD, so the free RAM at the start is what the pool can take")
-    if vram < 23 and not ds4 and not mm3 and family not in ("qwen", "hy4", "ik2"):
+    if vram < 23 and not ds4 and not mm3 and family not in ("qwen", "qwen4moe", "hy4", "ik2"):
         # one small card: can any GLM-5.3-Flash quant start on it at all (glm_fit_verdict)?  Where none can, say so
         # here - the model's choice (step 2) then stops before any download
         try:
@@ -2484,7 +2931,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
             ok(msg + f"; with {vram:.0f} GB of VRAM that holds {DS4} at {DS4_EXL3.get(ds4_quant, DS4_EXL3['exl3'])['bits']} bits")
         if len(chosen) % 2 or len({round(g["vram_gb"]) for g in chosen}) > 1:
             ok("tensor parallel pairs equal GPUs: a GPU without an equal neighbour runs its layers alone")
-    elif hy4 or ik2:   # (Hy4: its routed experts that are not in VRAM read in place; Inkling 2: all in VRAM)
+    elif hy4 or ik2 or family == "qwen4moe":   # (Hy4, Qwen4: the experts not in VRAM read in place; Inkling 2: all in VRAM)
         ok(msg)
     else:
         ok(msg + ("" if total >= 60 else " - it runs with 32 GB; more RAM keeps more experts close and is faster"))
@@ -2530,13 +2977,16 @@ def context_label(n: int) -> str:
     return f"{n // 1048576}M" if n % 1048576 == 0 else f"{n // 1024}K"
 
 
-def choose_context(a, prev_ctx, contexts=CONTEXTS, recommended=DEFAULT_CONTEXT) -> int:
+def choose_context(a, prev_ctx, contexts=CONTEXTS, recommended=DEFAULT_CONTEXT, notes=None) -> int:
+    """The context from the menu; `notes` ({context: text}, optional) says what each one takes - memory and how the
+    model runs there - beside its size (Qwen4-35B-A3B: tools/qwen4moe_setup.py context_notes)."""
     if a.context:
         return a.context
     default = prev_ctx if prev_ctx in contexts else recommended
     pick = choose("Context?", ["Context length = how much text the model sees at once (the chat, files, tool output). "
                                "A longer one takes", "VRAM from the expert cache, so answers get a little slower:"],
-                  [(f"{context_label(c)} tokens", "recommended" if c == recommended else None, None) for c in contexts],
+                  [(f"{context_label(c)} tokens" + (f" - {notes[c]}" if notes and c in notes else ""),
+                    "recommended" if c == recommended else None, None) for c in contexts],
                   contexts.index(default), a.yes)
     return contexts[pick]
 
@@ -2658,8 +3108,8 @@ def setup_title(cfg: dict) -> str:
 # (maya-ds4 --parallel: a conversation's state each, their tokens decoded together), MiniMax-M3.1-Flash's (maya-mm3
 # --parallel: a KV cache each in VRAM - no KV streaming, no DSpark); and Inkling-2-Mini's (maya-ik2 --parallel: the
 # resident path on one GPU, a slot each with the context shared out, no drafting - not Inkling-2-Small's, see
-# parallel_ok)
-PARALLEL_FAMILIES = ("glm", "deepseek", "minimax")
+# parallel_ok); and Qwen4-35B-A3B's (maya-qwen4moe --parallel: a sequence each, their tokens in one batched step)
+PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen4moe")
 
 
 def parallel_ok(a, family: str, cfg: dict | None = None) -> bool:
@@ -2677,9 +3127,9 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
     if getattr(a, "parallel", None) is not None and not parallel_ok(a, family, cfg):
         ik2 = (ik2_cfg_shown(cfg) if cfg is not None else ik2_shown(a)) if family == "ik2" else None
         model = DS4 if family == "deepseek" else MM3 if family == "minimax" else HY4 if family == "hy4" else \
-            ik2 if family == "ik2" else LING if family == "ling" else QWEN_SHOWN
-        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and {IK2_SHOWN}; "
-             f"{model} serves one request at a time",
+            ik2 if family == "ik2" else LING if family == "ling" else QWEN4_SHOWN if family == "qwen4moe" else QWEN_SHOWN
+        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, {IK2_SHOWN} and "
+             f"{QWEN4_SHOWN}; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
 
 
@@ -2693,11 +3143,19 @@ def choose_family(a, prev: dict) -> str:
     is the default."""
     if a.model:
         return "deepseek" if a.model == DS4 else "minimax" if a.model == MM3 else "qwen" if a.model == QWEN else \
-            "hy4" if a.model == HY4 else "ik2" if a.model == IK2 else "ling" if a.model == LING else "glm"
+            "hy4" if a.model == HY4 else "ik2" if a.model == IK2 else "ling" if a.model == LING else \
+            "qwen4moe" if a.model == QWEN4 else "glm"
     if getattr(a, "qwen_quant", None):                 # (--qwen-quant alone: Qwen's files named)
         return "qwen"
     if getattr(a, "hy4_quant", None):                  # (--hy4-quant alone: Hy4-Flash's)
         return "hy4"
+    if getattr(a, "qwen4moe_quant", None):             # (--qwen4moe-quant alone: Qwen4-35B-A3B's)
+        return "qwen4moe"
+    # a folder or GGUF holding a Qwen4 model goes to qwen4moe before the fallbacks below (plan 2.3); a Qwen3.8 one, and
+    # anything else, as before
+    fam = qwen4_family(getattr(a, "model_dir", None)) or qwen4_family(getattr(a, "gguf_dir", None))
+    if fam:
+        return fam
     metal = getattr(a, "backend", None) == "metal"
     if a.gguf_dir or a.draft or (metal and not a.model_dir):     # (Metal runs GLM only: no question)
         return "glm"
@@ -2742,6 +3200,23 @@ def choose_family(a, prev: dict) -> str:
              "read from the SSD; tool calls, its three reasoning efforts, MTP drafting, up to a 256K context; text only. "
              f"Or the base model itself in unsloth's UD-IQ2_XS GGUF ({qwen_entry(QWEN_UD)['download_gb']:.0f} GB).")]
     keys = ("glm", "glm53") + FAMILIES[1:]             # (the rows: GLM-5.3 (744B) is its own row of the "glm" family)
+    # Qwen4-35B-A3B (maya-qwen4moe): its row just after Qwen-3.8's once its download list is published
+    # (tools/qwen4/download.json), or where it was set up before; --model qwen4 and a folder that holds it name it either way
+    # - and its FITQ quant, once offered, puts it at the TOP of the list, recommended where this PC runs it (owner,
+    #   8 Dec 2026: "we will add this new fitq quant to the top of the model picker and recommend it ahead of anything
+    #   else"; Q4S.recommend is the one rule, asked here with this PC's own GPUs and RAM)
+    q4man = Q4S.load_manifest()
+    fitq_offered = any(n in Q4S.FITQ_QUANTS for n in Q4S.listed(q4man))
+    if fitq_offered:
+        runs = qwen4_fitq_runs_here(q4man, prev)
+        rows.insert(0, (QWEN4_SHOWN, "recommended" if runs else None, qwen4_about()))
+        keys = ("qwen4moe",) + keys
+        if runs and not prev:                          # (a first setup: the recommendation pre-selected)
+            default = "qwen4moe"
+    elif default == "qwen4moe" or Q4S.listed(q4man):
+        at = keys.index("qwen") + 1
+        rows.insert(at, (QWEN4_SHOWN, None, qwen4_about()))
+        keys = keys[:at] + ("qwen4moe",) + keys[at:]
     # Hy4-Flash, the last row: Maya's own sizes that are uploaded (hy4_published), then Tencent's own Q4_K_M;
     # --model / --hy4-quant name it either way (AMD under Windows: experimental - check_pc says so)
     hy4s = [k for k in HY4_QUANTS if hy4_published(k)]
@@ -2772,12 +3247,30 @@ def choose_family(a, prev: dict) -> str:
     rows.append((f"{IK2_SHOWN}", None, ik2_about()))
     keys = tuple(k for k in keys if k != "ik2") + ("ik2-small", "ik2",)   # (its row is the last)
     was53 = default == "glm" and bool(prev) and G53.config_is_glm_dsa(prev)
+    was1214 = default == "deepseek" and bool(prev) and ds4_is_1214(Q.config_key(prev))
+    xs1214 = ds4_maya_published("1214-maya-xs")
+    if was1214 or xs1214 or ds4_1214_ud_offered():
+        at = keys.index("deepseek")
+        rows.insert(at, (DS4_1214, None,
+                         "DeepSeek's DeepSeek-V4.1-Flash-1214 (748B), the newer checkpoint: " +
+                         ("Maya's own Maya-XS GGUF quant (recommended; ~121 GB in memory)" +
+                          (f", or unsloth's {len(ds4_1214_ud_offered())} GGUFs ({ds4_1214_ud_span()})"
+                           if ds4_1214_ud_offered() else "") if xs1214 else
+                          f"unsloth's {len(ds4_1214_ud_offered())} GGUFs ({ds4_1214_ud_span()}) - Maya's own Maya-XS "
+                          "joins the list, recommended, once it is published") +
+                         "; Maya's Q6_K n-gram tables, 2-bit DSpark drafter and BF16 vision tower with each; NVIDIA "
+                         "from V100 on or AMD, Linux or Windows; 1M context, parallel tool calls."))
+        keys = keys[:at] + ("deepseek-1214",) + keys[at:]
     if default == "ik2" and prev and not Q.is_ik2_mini(prev):
         default = "ik2-small"                          # (Inkling-2-Small set up before: its row)
-    pick = keys[choose("Model?", ["Which model to set up:"], rows, keys.index("glm53" if was53 else default), a.yes)]
+    pick = keys[choose("Model?", ["Which model to set up:"], rows,
+                       keys.index("glm53" if was53 else "deepseek-1214" if was1214 else default), a.yes)]
     if pick in ("glm", "glm53"):
         a.glm_part = "glm53" if pick == "glm53" else "flash"   # (choose_model lists that model's files only)
         return "glm"
+    if pick == "deepseek-1214":                        # (its files: Maya-XS alone, else asked - choose_ds4_quant)
+        a.ds4_quant, a.ds4_1214 = None, True
+        return "deepseek"
     if pick == "ik2-small":
         a.ik2_quant, a.ik2_small_auto = Q.IK2_SMALL_QUANT, True   # (its file set: ik2_quant_pick, by the PC)
         return "ik2"
@@ -3550,6 +4043,64 @@ def vs_env(env=None) -> dict:
     return env
 
 
+def _norm_win_path(p: str) -> str:
+    return p.strip().replace("\\", "/").rstrip("/").lower()
+
+
+def stale_msvc_cache(build_dir: Path, vcvars, vcvars_extra: str = "", conf=()) -> str | None:
+    """When build_dir/CMakeCache.txt pins an MSVC cl.exe from a different Visual Studio install or toolset than
+    `vcvars` + `vcvars_extra` will put on INCLUDE/LIB, return a short reason (else None) - mixing cl.exe and
+    headers/libs from two VS installs fails at link with LNK1120 (#1367).  Skips builds that pass their own
+    C/C++ compiler (HIP clang, SYCL icx) or whose cache does not use cl.exe."""
+    if not vcvars or any(str(c).startswith(("-DCMAKE_CXX_COMPILER=", "-DCMAKE_C_COMPILER=")) for c in conf):
+        return None
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.is_file():
+        return None
+    try:
+        text = cache.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    m = (re.search(r"^CMAKE_CXX_COMPILER:FILEPATH=(.+)$", text, re.M)
+         or re.search(r"^CMAKE_C_COMPILER:FILEPATH=(.+)$", text, re.M))
+    if not m:
+        return None
+    cached_raw = m.group(1).strip()
+    cached = _norm_win_path(cached_raw)
+    if not cached.endswith("/cl.exe"):
+        return None
+    vc_parts = _norm_win_path(str(vcvars)).split("/")
+    if len(vc_parts) < 4 or vc_parts[-3:-1] != ["auxiliary", "build"]:
+        return None
+    msvc_root = "/".join(vc_parts[:-3]) + "/tools/msvc/"
+    if not cached.startswith(msvc_root):
+        return f"cached compiler {cached_raw} is from another Visual Studio install than {vcvars}"
+    mv = re.search(r"-vcvars_ver=(\d+\.\d+)", vcvars_extra or "")
+    if mv:
+        want = mv.group(1)
+        rel = cached[len(msvc_root):]
+        if not rel.startswith(want + ".") and not rel.startswith(want + "/"):
+            return f"cached compiler {cached_raw} does not match requested MSVC toolset {want}"
+    return None
+
+
+def clear_stale_msvc_cache(build_dir: Path, vcvars, vcvars_extra: str = "", conf=()) -> bool:
+    """Remove CMakeCache.txt and CMakeFiles in `build_dir` when stale_msvc_cache() flags a compiler mismatch."""
+    reason = stale_msvc_cache(build_dir, vcvars, vcvars_extra, conf)
+    if not reason:
+        return False
+    say(f"  Clearing stale CMake cache in {build_dir.name} ({reason}) ...")
+    try:
+        (build_dir / "CMakeCache.txt").unlink(missing_ok=True)
+        cmf = build_dir / "CMakeFiles"
+        if cmf.exists():
+            shutil.rmtree(cmf)
+    except OSError as e:
+        warn(f"could not clear stale CMake cache in {build_dir} ({e}); delete CMakeCache.txt and CMakeFiles manually")
+        return False
+    return True
+
+
 def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None, what="the engine",
                 log="build-engine.log") -> str | None:
     """CMake's configure, then its build (once more when that stops: it continues where it stopped).  None when both
@@ -3573,6 +4124,8 @@ def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None, what="t
         extra, note = S.vcvars_args(vcvars, nvcc)           # (the toolset a CUDA release takes: issue #992)
         if note:
             warn(note)
+        if "-B" in conf:
+            clear_stale_msvc_cache(Path(conf[conf.index("-B") + 1]), vcvars, extra, conf)
         bat.write_text(f'@echo off\r\ncall "{vcvars}"{extra} >nul\r\n{cmdline(conf)} || exit /b 3\r\n{cmdline(build)} && exit /b 0'
                        '\r\necho   (the build stopped - trying it once more: it continues where it stopped)\r\n'
                        f'{cmdline(build)} || exit /b 4\r\n', encoding="utf-8")
@@ -3681,7 +4234,7 @@ def toolchain_for(archs, nvcc_given: str | None, hc_given: str | None) -> tuple:
                     bat.write_text(f'@echo off\r\ncall "{vcvars}"{S.vcvars_args(vcvars, nv)[0]} >nul\r\n{cmdline(cmd)}\r\n',
                                    encoding="utf-8")
                     cmd = ["cmd", "/c", str(bat)]
-                if subprocess.run(cmd, capture_output=True, text=True,
+                if subprocess.run(cmd, capture_output=True, text=True, errors="replace",
                                   env=vs_env() if vcvars else None).returncode == 0:
                     ok(f"{nv} with " + ("Visual Studio's C++ compiler" if WIN else c or "the default g++"))
                     return nv, c
@@ -3691,8 +4244,7 @@ def toolchain_for(archs, nvcc_given: str | None, hc_given: str | None) -> tuple:
 
 
 def hip_toolchain(pc: dict) -> tuple:
-    """(ROCm root, its clang++, its bin folder, the build's environment) for a HIP build - the engine's and, on
-    Windows, the vision encoder's (#345)."""
+    """ROCm root, clang++, bin folder and build environment for both the HIP engine and vision encoder."""
     root = Path(pc["rocm"])
     clang = hip_clang(root) or root / "llvm/bin/clang++"
     bindir = Path(pc.get("rocm_bin") or root / "bin")
@@ -3766,6 +4318,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
              "-DMAYA_ENABLE_HIP=ON", "-DMAYA_ENABLE_CUDA=OFF", "-DMAYA_PREFILL_MMQ=ON",
              "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
              f"-DCMAKE_HIP_ARCHITECTURES={';'.join(pc['archs'])}",
+             f"-DQ4_HIP_ARCHITECTURES={';'.join(pc['archs'])}",
              f"-DCMAKE_HIP_COMPILER={clang.as_posix()}", f"-DCMAKE_PREFIX_PATH={root.as_posix()}",
              f"-DMAYA_GGML_DIR={llama.as_posix()}"]
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
@@ -3833,7 +4386,37 @@ def compile_engine_metal(llama: Path, src: str, soft=False) -> dict | None:
     return meta
 
 
-ENGINE_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-ling")
+def compile_engine_qwen4moe_cpu(llama: Path, src: str, target: str = "maya-qwen4moe") -> dict:
+    """maya-qwen4moe with no GPU backend, for a PC with no GPU its GPU build takes (check_pc's cpu backend): the CMake
+    configure is MAYA_QWEN4MOE_ONLY=ON, which builds cmake/qwen4moe.cmake and no other target, in build-cpu/ - no
+    CUDA, HIP or SYCL switch, and BUILD itself untouched (its cache stays the CUDA one the other engines share).  The
+    CPU reference computes every quant there, slower; the engine reads the same GGUF files."""
+    cmake = pick_cmake()
+    if cmake is None:
+        fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
+    gen = cached_generator()
+    ninja = venv_tool("ninja") or shutil.which("ninja")
+    conf = [cmake]
+    if ninja and gen in (None, "Ninja"):
+        conf += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"]
+    conf += ["-S", str(ROOT), "-B", str(BUILD), "-DMAYA_QWEN4MOE_ONLY=ON", "-DMAYA_ENABLE_CUDA=OFF",
+             "-DMAYA_ENABLE_HIP=OFF", "-DMAYA_ENABLE_SYCL=OFF", "-DCMAKE_BUILD_TYPE=Release"]
+    if (llama / "CMakeLists.txt").exists():
+        conf.append(f"-DMAYA_GGML_DIR={llama}")
+    say("  Compiling maya-qwen4moe for the CPU (no GPU this PC's build takes) ... (a minute)")
+    stopped = cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", target, "-j", str(os.cpu_count() or 4)],
+                          dict(os.environ), "build-maya.bat",
+                          vcvars=S.find_vcvars(cuda=False) if WIN else None)
+    if stopped:
+        return stop(stopped)
+    meta = {"backend": "cpu", "src": src, "llama": str(llama), "date": time.strftime("%Y-%m-%d %H:%M"),
+            "targets": [target], "lib_dirs": []}
+    STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    ok(f"engine compiled: {exe_for_target(target)} (CPU)")
+    return meta
+
+
+ENGINE_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-ling", "maya-qwen4moe")
 
 
 def target_of_exe(exe) -> str | None:
@@ -3941,6 +4524,14 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
             ok(f"Metal engine already compiled: {exe}")
             return meta
         return compile_engine_metal(llama, src)
+    if pc.get("backend") == "cpu":
+        # (Qwen4-35B-A3B on a PC with no GPU its GPU build takes: the CPU build in build-cpu/, MAYA_QWEN4MOE_ONLY -
+        #  the engine alone, whose --backends says "cpu")
+        if (exe.exists() and not a.rebuild and meta.get("backend") == "cpu" and meta.get("src") == src
+                and target in (meta.get("targets") or [])):
+            ok(f"CPU engine already compiled: {exe}")
+            return meta
+        return compile_engine_qwen4moe_cpu(llama, src, target=target)
     # --rebuild: every engine this PC uses, with the same compiler and GPUs (not only this model's - #1066)
     every = engines_in_use(target) if a.rebuild else [target]
     if len(every) > 1:
@@ -3949,11 +4540,16 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
         if (exe.exists() and not a.rebuild and meta.get("backend") == "intel" and meta.get("src") == src
                 and target in (meta.get("targets") or [])):
             # (built without oneMKL and it is installed now: once more, to use it)
-            if meta.get("onemkl") is not False or not intel_onemkl(
-                    S.oneapi_env(pc["oneapi"], S.find_vcvars(cuda=False) if WIN else None)):
+            env_now = None
+            if meta.get("onemkl") is False or (not WIN and meta.get("ocloc") is False):
+                env_now = S.oneapi_env(pc["oneapi"], S.find_vcvars(cuda=False) if WIN else None)
+            if meta.get("onemkl") is False and env_now and intel_onemkl(env_now):
+                say("  oneMKL is installed now: the engine is compiled once more to use it")
+            elif not WIN and meta.get("ocloc") is False and env_now and intel_ocloc(env_now):
+                say("  ocloc is installed now: the engine is compiled once more with ahead-of-time Arc GPU kernels")
+            else:
                 ok(f"Intel engine already compiled: {exe}")
                 return meta
-            say("  oneMKL is installed now: the engine is compiled once more to use it")
         return compile_engine_intel(pc, llama, src, target=target)
     if pc.get("backend") == "hip":
         # (compiled for this model's GPUs and the other installed models' already: nothing to do - hip_archs_in_use)
@@ -3994,7 +4590,7 @@ def mixed_builds(a, pc, llama: Path, target: str, quiet: bool = False) -> None:
     or the start: the model then runs on the AMD GPU alone.  Elsewhere (Windows, no NVIDIA card, a CUDA or Metal
     setup): nothing, not a line.  quiet (a start): a line only when something is compiled."""
     global BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE
-    if WIN or pc.get("backend") != "hip" or target not in ("maya", "maya-ds4"):
+    if WIN or pc.get("backend") != "hip" or target not in mixed_targets():
         return
     try:
         cards = [g for g in (S.gpus() or []) if int(g.get("arch") or 0) >= MIN_CC]
@@ -4047,6 +4643,13 @@ def mixed_builds(a, pc, llama: Path, target: str, quiet: bool = False) -> None:
         BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE = old
 
 
+def mixed_targets() -> tuple:
+    """The engines whose CUDA build mixed_builds compiles beside the HIP one: GLM's and DeepSeek's, and maya-qwen4moe
+    once its engine has the two-GPU run (serve/mixed_gpus.py READY; plan decision 3: after the merge)."""
+    from serve import mixed_gpus as MG
+    return ("maya", "maya-ds4") + tuple(t for t in ("maya-qwen4moe",) if MG.READY.get(t))
+
+
 def refresh_mixed_builds(cfg: dict) -> None:
     """At a start: the two-GPU mode's second engine (mixed_builds) compiled again when the source changed (a git
     pull) - only where the setup compiled it before and the config does not say "mixed_gpus": false."""
@@ -4059,7 +4662,7 @@ def refresh_mixed_builds(cfg: dict) -> None:
     pc = {"backend": "hip", "rocm": meta["rocm"], "archs": meta["archs"],
           "gpus": [{"index": i} for i in (cfg.get("gpu") or [0])]}
     mixed_builds(None, pc, Path(meta.get("llama") or ROOT / "third_party/llama.cpp"),
-                 "maya-ds4" if mixed_family(cfg) == "deepseek" else "maya", quiet=True)
+                 {"deepseek": "maya-ds4", "qwen4moe": "maya-qwen4moe"}.get(mixed_family(cfg), "maya"), quiet=True)
 
 
 def refresh_engine(cfg: dict) -> None:
@@ -4070,9 +4673,9 @@ def refresh_engine(cfg: dict) -> None:
     exe = Path(cfg["exe"]).resolve()
     target = "maya-ds4" if exe == DS4_EXE.resolve() else "maya-mm3" if exe == MM3_EXE.resolve() else \
         "maya-hy4" if exe == HY4_EXE.resolve() else "maya-ik2" if exe == IK2_EXE.resolve() else \
-        "maya-ling" if exe == LING_EXE.resolve() else "maya"
+        "maya-ling" if exe == LING_EXE.resolve() else "maya-qwen4moe" if exe == QWEN4_EXE.resolve() else "maya"
     if not meta or exe not in (EXE.resolve(), DS4_EXE.resolve(), MM3_EXE.resolve(), HY4_EXE.resolve(),
-                               IK2_EXE.resolve(), LING_EXE.resolve()):
+                               IK2_EXE.resolve(), LING_EXE.resolve(), QWEN4_EXE.resolve()):
         return
     src = S.source_hash(S.ENGINE_SOURCES)
     if meta.get("src") == src and target in (meta.get("targets") or ["maya"]):
@@ -4110,6 +4713,9 @@ def refresh_engine(cfg: dict) -> None:
                  "with is gone: the engine from before does not match this version, so it is not started",
                  f"{ME} --setup --rebuild fetches it and compiles the engine again")
         compile_engine_metal(llama, src, soft=True)
+        return
+    if cfg.get("backend") == "cpu":                    # (the CPU build of maya-qwen4moe: no toolkit to find)
+        compile_engine_qwen4moe_cpu(Path(meta.get("llama") or ROOT / "third_party/llama.cpp"), src, target=target)
         return
     say("  The engine's source changed since it was compiled (an update): compiling what changed ...")
     nvcc, llama = meta.get("nvcc"), Path(meta.get("llama") or ROOT / "third_party" / "llama.cpp")
@@ -4571,10 +5177,25 @@ def linked_downloads(m: dict, d: Path, missing: list) -> dict:
     return out
 
 
-def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) -> bool:
-    """Shows what would be downloaded - the source, the size, the exact commands - and downloads only after a yes
-    (or --download-model).  False: nothing was downloaded."""
-    m = m or glm_downloads()[quant]
+def check_build_disk_space(exe: Path, rebuild: bool = False) -> None:
+    """Check free disk space on ROOT before building the engine (build/ + third_party/llama.cpp need ~5-15 GB)."""
+    if not rebuild and exe.exists():
+        return
+    try:
+        free = shutil.disk_usage(existing(ROOT)).free / 1e9
+    except OSError:
+        return
+    if free < 3:
+        fail(f"not enough free space in {ROOT} to build the engine: only {free:.1f} GB free (need at least 3 GB)",
+             "free some space on the install drive before running setup")
+    if free < 10:
+        warn(f"low disk space in {ROOT}: {free:.1f} GB free (building the engine and third_party/llama.cpp needs "
+             "about 5-15 GB)")
+
+
+def _download_check_and_confirm(a, quant: str, d: Path, shards: list, m: dict, *, before_build: bool = False):
+    """Print download summary, verify disk space and HF token, and confirm interactively (default 'n').
+    Returns (proceed, missing, urls, curl, token)."""
     missing = [s for s in shards if file_incomplete(m, s)]
     urls = {s: file_url(m, hf_name(m, s)) for s in shards}
     on_disk = sum(s.stat().st_size for s in shards if s.exists()) / 1e9
@@ -4638,12 +5259,126 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) 
         fail(f"{m['repo']} is gated and no Hugging Face token was found",
              f"accept its terms at https://huggingface.co/{m['repo']}, then set HF_TOKEN (a read token from "
              f"https://huggingface.co/settings/tokens) or run `hf auth login`, and run {ME} again")
-    if not a.download_model and ask(f"  Download about {remaining:.0f} GB now with these commands? (y/n)",
-                                    ["y", "n"], "n", False) != "y":
+    prompt = (f"  Download about {remaining:.0f} GB after building the engine? (y/n; Enter skips)" if before_build else
+              f"  Download about {remaining:.0f} GB now with these commands? (y/n; Enter skips)")
+    if not getattr(a, "download_model", False) and ask(prompt, ["y", "n"], "n", False) != "y":
         say()
         say(f"Nothing was downloaded. When the files are in place, run {ME} again "
             f"({ME} --download-model downloads them without asking).")
+        return False, missing, urls, curl, token
+    return True, missing, urls, curl, token
+
+
+def preflight_download(a, quant: str, d: Path, shards: list, m: dict | None = None, *, exe: Path | None = None) -> bool:
+    """Step 2.5 (before compiling): check build disk space, missing model disk space, HF token, and confirm
+    interactive downloads upfront so a 20-40 minute build is not wasted when disk/token is missing or download is
+    declined.  Returns False to stop setup before compiling.  When `--yes` is set without `--download-model`, keeps
+    the compile-only path so scripts/tests that build without downloading still work."""
+    if exe is not None:
+        check_build_disk_space(exe, bool(getattr(a, "rebuild", False)))
+    if getattr(a, "yes", False) and not getattr(a, "download_model", False):
+        return True
+    m = m or glm_downloads()[quant]
+    missing = [s for s in shards if file_incomplete(m, s)]
+    if not missing:
+        return True
+    ok_go, missing, _, _, _ = _download_check_and_confirm(a, quant, d, shards, m, before_build=True)
+    if not ok_go:
         return False
+    confirmed = getattr(a, "_download_confirmed", None)
+    if confirmed is None:
+        confirmed = set()
+        try:
+            a._download_confirmed = confirmed
+        except AttributeError:
+            confirmed = None
+    if confirmed is not None:
+        confirmed.add((str(d), tuple(s.name for s in missing)))
+    return True
+
+
+# The owner's own Hugging Face accounts: a pinned revision there that is gone stays an error (revision_fallback)
+OWN_HF_ORGS = ("peasantsmith",)
+UPDATE_HOW = "update Maya (the page's Settings > About and updates, or git pull, then the setup again)"
+
+
+def hf_head(url: str, token: str | None = None) -> tuple:
+    """A Hugging Face resolve URL asked with HEAD, its redirect not followed: (status, headers in lower case) - the Hub
+    names an LFS file's size and sha256 there (x-linked-size, x-linked-etag) before anything is downloaded.  (None,
+    {}) when it cannot be asked (no network): nothing is concluded from that."""
+    import urllib.error
+    import urllib.request
+
+    class _Stay(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "maya-setup",
+                                                              **({"Authorization": f"Bearer {token}"} if token else {})})
+    try:
+        with urllib.request.build_opener(_Stay).open(req, timeout=30) as r:
+            return r.status, {k.lower(): v for k, v in r.headers.items()}
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}
+    except (OSError, ValueError):
+        return None, {}
+
+
+def revision_fallback(m: dict, missing: list, urls: dict, token: str | None = None) -> dict:
+    """urls for the missing files, where a THIRD-PARTY repo's pinned revision is gone (the Hub answers 404: a publisher
+    rewrote its repo's history, as unsloth did with DeepSeek's GGUFs) the same path on its main branch instead - only
+    when the Hub says the file there is the pinned one: its size and (an LFS file's) sha256 equal the pins, asked
+    before any byte is downloaded; else the setup stops (the publisher changed the file: Maya's pins must be updated).
+    The owner's own repos (OWN_HF_ORGS) never fall back: a revision missing there stays an error.  The download's own
+    size and sha256 checks run after it as for every file."""
+    out = dict(urls)
+    for s in missing:
+        name = hf_name(m, s)
+        repo, revision = (m.get("sources") or {}).get(name) or (m["repo"], m["revision"])
+        if repo.split("/")[0] in OWN_HF_ORGS or revision == "main":
+            continue
+        status, _ = hf_head(urls[s], token)
+        if status != 404:
+            continue                                   # (there, or not answered: the download as pinned)
+        folder = (m.get("source_folders") or {}).get(name, m["folder"]) if name in (m.get("sources") or {}) else m["folder"]
+        main = hf_url(repo, "main", folder, (m.get("hub_names") or {}).get(name, name))
+        st, h = hf_head(main, token)
+        want_size, want_sha = (m.get("files") or {}).get(name), (m.get("sha256") or {}).get(name)
+        if st not in (200, 301, 302, 303, 307, 308):
+            fail(f"{name}: {repo} no longer has the revision Maya pinned ({revision[:8]}), and its main branch has no "
+                 "such file", f"{UPDATE_HOW}: a newer release pins the files the publisher has now")
+        size = h.get("x-linked-size") or (h.get("content-length") if st == 200 else None)
+        sha = (h.get("x-linked-etag") or "").strip().strip('"').lower()
+        if (size is not None and want_size is not None and int(size) != int(want_size)) or \
+                (len(sha) == 64 and want_sha and sha != str(want_sha).lower()):
+            fail(f"{name}: {repo} changed this file after Maya pinned it (revision {revision[:8]} is gone; the file on "
+                 f"its main branch is not the same bytes) - nothing was downloaded",
+                 f"{UPDATE_HOW}: a newer release pins the publisher's new file")
+        say(f"  {repo} no longer has the revision Maya pinned ({revision[:8]}): {name} comes from its main branch - the "
+            "same file (" + ("size and sha256" if len(sha) == 64 else "size") + " checked by the Hub's listing; "
+            "the download is checked again)")
+        out[s] = main
+    return out
+
+
+def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) -> bool:
+    """Shows what would be downloaded - the source, the size, the exact commands - and downloads only after a yes
+    (or --download-model).  False: nothing was downloaded."""
+    m = m or glm_downloads()[quant]
+    missing = [s for s in shards if file_incomplete(m, s)]
+    key = (str(d), tuple(s.name for s in missing))
+    confirmed = getattr(a, "_download_confirmed", None)
+    if confirmed and key in confirmed:
+        confirmed.discard(key)
+        urls = {s: file_url(m, hf_name(m, s)) for s in shards}
+        curl = shutil.which("curl")
+        if curl and m.get("gated") and not curl_drops_auth(curl):
+            curl = None
+        token = hf_token() if m.get("gated") else None
+    else:
+        ok_go, missing, urls, curl, token = _download_check_and_confirm(a, quant, d, shards, m, before_build=False)
+        if not ok_go:
+            return False
+    urls = revision_fallback(m, missing, urls, token)   # (a third-party repo's revision gone: main, the same bytes)
     d.mkdir(parents=True, exist_ok=True)
     if curl:
         fetch_files(m, shards, missing, urls)
@@ -4916,6 +5651,105 @@ def exl3_folder_family(path) -> str | None:
     return {"glm5_next": "glm", "minimax_m3_vl": "minimax"}.get(conf.get("model_type"))
 
 
+def qwen4_family(where) -> str | None:
+    """"qwen4moe" for a folder or GGUF (--model-dir / --gguf-dir) that holds a Qwen4 MoE model, by
+    tools/qwen4moe_detect.py (qwen4_own: the folder, then its subfolders one level down); a dense Qwen4 there alone is
+    refused with the detector's line.  None for anything else - a Qwen3.8 GGUF (it stays on the `maya` engine), another
+    model, no GGUF: the setup goes on as before."""
+    own = qwen4_own(where)
+    if own is None:
+        return None
+    ok(own.line())
+    return QD.FAMILY[QD.QWEN4MOE]
+
+
+def qwen4_engine_flags() -> frozenset:
+    """The flags the built maya-qwen4moe lists in its --help: the setup writes an option's flag (--ple, --mtp, --mmproj)
+    only when the engine takes it.  Empty when it is not built or does not answer."""
+    if not QWEN4_EXE.exists():
+        return frozenset()
+    try:
+        r = subprocess.run([str(QWEN4_EXE), "--help"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    return Q4S.flags_in_help((r.stdout or "") + (r.stderr or ""))
+
+
+def qwen4_pc_now() -> dict:
+    """This PC's GPUs as the setup's PC check names them, read without asking anything (NVIDIA, AMD, discrete Intel),
+    for a figure before check_pc: {"backend", "gpus"}; no GPU: {"backend": "cpu", "gpus": []}."""
+    for backend, read in (("cuda", lambda: S.gpus()), ("hip", lambda: S.amd_gpus()),
+                          ("intel", lambda: [g for g in S.intel_gpus() if g.get("discrete")])):
+        try:
+            cards = list(read() or [])
+        except Exception:  # noqa: BLE001 - no tools for that vendor
+            cards = []
+        if cards:
+            return {"backend": backend, "gpus": cards}
+    return {"backend": "cpu", "gpus": []}
+
+
+def qwen4_host(pc: dict, model_dir: Path | None = None) -> dict:
+    """The host's own figures every Qwen4 recommendation is asked with - the one place they are gathered (the setup's
+    model list and quant question, --check, the Models page): each GPU's memory for the model and the RAM beside it
+    (ling_memory: an APU's pool counted once), the total RAM, whether the memory is unified, and the free disk where
+    the model's files go (None: not known)."""
+    ram = mem_gb()[0]
+    vrams, ram_fit = ling_memory(pc, ram)
+    apu = any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
+    disk = shutil.disk_usage(existing(Path(model_dir))).free / 1e9 if model_dir is not None else None
+    return {"vrams": vrams, "ram_gb": ram_fit, "unified": apu, "ram_total_gb": ram, "disk_free_gb": disk,
+            "model_dir": Path(model_dir) if model_dir is not None else None}
+
+
+def qwen4_recommend(man: dict, pc: dict | None = None, model_dir: Path | None = None, ctx: int | None = None,
+                    kv: str | None = None) -> dict:
+    """Q4S.recommend (the one rule) with qwen4_host's figures of this PC (pc None: qwen4_pc_now)."""
+    h = qwen4_host(pc if pc is not None else qwen4_pc_now(), model_dir)
+    return Q4S.recommend(man, h["vrams"], h["ram_gb"], ctx or Q4S.DEFAULT_CONTEXT, Q4S.kv_of(kv), unified=h["unified"],
+                         ram_total_gb=h["ram_total_gb"], disk_free_gb=h["disk_free_gb"], model_dir=h["model_dir"])
+
+
+def qwen4_models_dir(prev: dict | None = None) -> Path:
+    """Where a Qwen4 setup puts its files when nothing says otherwise: the config before's models folder, else the
+    setup's default (set_up_qwen4moe's)."""
+    inst = (prev or {}).get("installer") or {}
+    root = Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models"
+    return root / QWEN4
+
+
+def qwen4_fitq_runs_here(man: dict, prev: dict | None = None) -> bool:
+    """Whether the one rule recommends the FITQ quant on this PC (qwen4_recommend, its default models folder); False
+    when nothing can be read."""
+    try:
+        return bool(qwen4_recommend(man, model_dir=qwen4_models_dir(prev))["fitq_runs"])
+    except Exception:  # noqa: BLE001 - no figures for this PC: not recommended
+        return False
+
+
+def qwen4_about() -> str:
+    """Qwen4-35B-A3B's row in the setup's model list."""
+    man = Q4S.load_manifest()
+    names = Q4S.listed(man)
+    by_size = sorted(names, key=lambda n: Q4S.download_gb(man, n) or 0.0)
+    sizes = (f" ({by_size[0]} {Q4S.download_gb(man, by_size[0]):.0f} GB to {by_size[-1]} "
+             f"{Q4S.download_gb(man, by_size[-1]):.0f} GB)") if by_size else ""
+    gpu = [b for b in ("cuda", "hip", "sycl") if b in Q4S.ENGINE_BACKENDS]
+    where = ("NVIDIA from V100 on, AMD" + (" and Intel Arc" if "sycl" in gpu else "") + ", Linux or Windows; the "
+             "experts that do not fit in VRAM kept in RAM (a PC with no such GPU computes on the CPU, slower)") if gpu else \
+        "on the CPU for now (its NVIDIA, AMD and Intel kernels are on the way), Linux or Windows"
+    n_fitq = len([n for n in names if n in Q4S.FITQ_QUANTS])
+    kinds = (f"{len(names) - n_fitq} GGUF quants (unsloth and ISTA-DASLab)" +
+             (f" and {n_fitq} FITQ quant{'s' if n_fitq > 1 else ''} (Maya's repo)" if n_fitq else ""))
+    lead = (f"recommended: {Q4S.shown(n_first.lower())} (one file with its drafter and n-gram table), then "
+            if (n_first := next((n for n in names if n in Q4S.FITQ_QUANTS), None)) else "")
+    got = (f"{lead}{kinds} read in place{sizes}, the one that fits this PC pre-selected"
+           if names else f"a GGUF of it you already have (--model-dir; {len(Q4S.OFFERED)} quants to "
+           "download come with Maya's download list)")
+    return (f"Qwen's {QWEN4_SHOWN} (35B, 8 of 256 experts a token, about 3B active) on its own engine, "
+            f"maya-qwen4moe: {got}; {where}; its reasoning efforts, tool calls, up to a 1M context; Apache-2.0.")
+
+
 def safetensors_short(path: Path) -> str | None:
     """Why a .safetensors file is not whole, or None: the last tensor its header names must end inside the file."""
     if not path.is_file():
@@ -5022,9 +5856,15 @@ def fetch(url: str, dst: Path, want: str | None) -> None:
 ABLATE_DIRECTIONS = {"glm": ("GLM-5.3-Flash", "peasantsmith/GLM-5.3-Flash-Maya-GGUF"),
                      "glm-dsa": ("GLM-5.3", "peasantsmith/GLM-5.3-Maya-GGUF"),
                      "deepseek": ("DeepSeek-V4.1-Flash", "peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF"),
+                     "deepseek-1214": ("DeepSeek-V4.1-Flash-1214", "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF"),
                      "minimax": ("MiniMax-M3.1-Flash", "peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"),
-                     "ik2": ("Inkling-2-Mini", "peasantsmith/Inkling-2-Mini-Maya-GGUF")}
+                     "ik2": ("Inkling-2-Mini", "peasantsmith/Inkling-2-Mini-Maya-GGUF"),
+                     "qwen4moe": ("Qwen4-35B-A3B", "peasantsmith/Qwen4-35B-A3B-Maya-GGUF")}
 ABLATE_DIR = "refusal-directions"
+# A direction file's name on the Hub where it is not its local name: DeepSeek-V4.1-Flash-1214's is stored as .bin (the
+# same bytes, a GGUF by content) so the Hub's model box keeps describing the model, not the control vector (the owner's
+# Hub rule, 15 Dec 2026); saved locally as <model>-refusal-direction.gguf like every other.  The older repos keep .gguf
+ABLATE_HUB_NAMES = {"deepseek-1214": "DeepSeek-V4.1-Flash-1214-refusal-direction.bin"}
 ABLATE_MAX_BYTES = 1 << 20
 
 
@@ -5056,9 +5896,10 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
     dst = models / ABLATE_DIR / name
     part = dst.with_name(name + ".part")
     why = ""
-    pin = ablate_pin(key, name)
+    hub = ABLATE_HUB_NAMES.get(key, name)              # (its name on the Hub: 1214's .bin)
+    pin = ablate_pin(key, hub)
     if pin is not None:   # (a pinned file - Inkling's, once its manifest names the revision: that revision, its size and sha256)
-        got = _fetch_ablate_file(hf_url(repo, pin[0], ABLATE_DIR, name), dst, part, model, repo, name, pin[1:])
+        got = _fetch_ablate_file(hf_url(repo, pin[0], ABLATE_DIR, hub), dst, part, model, repo, name, pin[1:])
         if got is True:
             return dst
         why = got
@@ -5068,7 +5909,7 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
         return None
     # the file sits in the repo's refusal-directions/ folder (at the repo's top the Hub took it for the model and showed
     # its few thousand values as the parameter count); a repo that still has it at the top is read there
-    for url in (hf_url(repo, "main", ABLATE_DIR, name), hf_url(repo, "main", "", name)):
+    for url in (hf_url(repo, "main", ABLATE_DIR, hub), hf_url(repo, "main", "", hub)):
         got = _fetch_ablate_file(url, dst, part, model, repo, name)
         if got is True:
             return dst
@@ -5082,13 +5923,16 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
     return None
 
 
+ABLATE_MANIFESTS = {"ik2": IK2_MANIFEST, "qwen4moe": Q4S.MANIFEST, "deepseek-1214": DS4_1214_MANIFEST}
+
+
 def ablate_pin(key: str, name: str):
-    """(revision, size, sha256) of a direction file the model's manifest pins (tools/ik2/download.json's "ablate"),
-    or None: no entry, or its revision / sha256 still a PLACEHOLDER (the file is not uploaded yet: the repo's main,
-    checked by its shape alone, as every other model's)."""
-    if key != "ik2":
+    """(revision, size, sha256) of a direction file the model's manifest pins (the "ablate" of tools/ik2/download.json
+    and tools/qwen4/download.json), or None: no entry, or its revision / sha256 still a PLACEHOLDER (the file is not
+    uploaded yet: the repo's main, checked by its shape alone, as every other model's)."""
+    if key not in ABLATE_MANIFESTS:
         return None
-    ent = read_json(IK2_MANIFEST).get("ablate") or {}
+    ent = read_json(ABLATE_MANIFESTS[key]).get("ablate") or {}
     f = (ent.get("files") or {}).get(name)
     rev = ent.get("revision")
     if not (isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{40}", rev) and isinstance(f, list) and len(f) == 2 and
@@ -5107,7 +5951,7 @@ def _fetch_ablate_file(url: str, dst: Path, part: Path, model: str, repo: str, n
         if shutil.which("curl"):
             r = subprocess.run(["curl", "-sS", "-L", "--fail", "--connect-timeout", "15", "--max-time", "60",
                                 "--max-filesize", str(ABLATE_MAX_BYTES), "-o", str(part), url],
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
             why = "" if r.returncode == 0 else ("the repo ships none yet" if r.returncode == 22 else
                                                 (r.stderr.strip().splitlines() or [f"curl exit code {r.returncode}"])[-1])
         else:
@@ -5264,15 +6108,18 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
                  "-DMAYA_VISION_HIP_TARGETS=" + ";".join(str(x) for x in archs),
                  "-DAMDGPU_TARGETS=" + ";".join(str(x) for x in archs),
                  "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(str(x) for x in archs)]
+        root, clang, bindir, env = hip_toolchain(pc)
         if WIN:
             # ggml's HIP backend compiles its kernels as C++ on Windows (CMake has no HIP language there): ROCm's
             # clang for C and C++, in Visual Studio's environment, as the engine (compile_engine_hip)
-            root, clang, bindir, env = hip_toolchain(pc)
             conf += [f"-DCMAKE_C_COMPILER={(clang.parent / 'clang.exe').as_posix()}",
                      f"-DCMAKE_CXX_COMPILER={clang.as_posix()}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}"]
             vcvars = S.find_vcvars(cuda=False)
         else:
-            conf.append("-DCMAKE_EXE_LINKER_FLAGS=-no-pie")
+            # A failed HIP compiler check caches empty Release flags. Rediscover it when repairing an incomplete build.
+            if (VBUILD / "CMakeCache.txt").is_file() and not VEXE.is_file():
+                conf.append("--fresh")
+            conf += [f"-DCMAKE_HIP_COMPILER={clang.as_posix()}", "-DCMAKE_EXE_LINKER_FLAGS=-no-pie"]
         if S.ARM and S.arm_cpu_arch():
             conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     elif not metal:                                    # (macOS: ggml builds its Metal backend by default, no CUDA)
@@ -5301,7 +6148,7 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
         say("  (once more, with all of llama.cpp's image library: -DMAYA_VISION_FULL=ON)")
         if not steps(["-DMAYA_VISION_FULL=ON"]):
             return False
-    if bindir is not None and VEXE.exists():
+    if WIN and bindir is not None and VEXE.exists():
         copy_hip_dlls(bindir, VEXE.parent)
     VSTAMP.write_text(json.dumps({"src": src, "archs": archs, "llama": str(llama),
                                   "backend": pc.get("backend"),
@@ -5740,16 +6587,19 @@ def set_arg(args: list, flag: str, value) -> None:
 def set_vram_reserve(args: list, family: str, mib: int, backend: str | None = None) -> str | None:
     """--vram-reserve-mib N (#1026) as the family's engine takes it, written into its arguments (`args` changed in
     place): GLM-5.3-Flash's and Qwen's `maya` --vram-reserve-mib N (MiB), DeepSeek's maya-ds4 --reserve-mib N (MiB),
-    MiniMax's maya-mm3 --reserve-gb (GiB) and Hy4-Flash's maya-hy4 --reserve-gb (GB of 10^9 bytes).  The flag and
+    MiniMax's maya-mm3, Ling's maya-ling and Qwen4's maya-qwen4moe --reserve-gb (GiB) and Hy4-Flash's maya-hy4
+    --reserve-gb (GB of 10^9 bytes).  The flag and
     value written, for the setup's line; None where the engine has no such setting (Inkling, the Metal engine)."""
     if family in ("glm", "qwen") and backend != "metal":
         flag, value = "--vram-reserve-mib", str(mib)
     elif family == "deepseek":
         flag, value = "--reserve-mib", str(mib)
-    elif family == "minimax":
+    elif family in ("minimax", "ling"):
         flag, value = "--reserve-gb", f"{mib / 1024:.3f}".rstrip("0").rstrip(".")
     elif family == "hy4":
         flag, value = "--reserve-gb", f"{mib * 1048576 / 1e9:.3f}".rstrip("0").rstrip(".")
+    elif family == "qwen4moe":                         # (maya-qwen4moe: --reserve-gb in GiB, as maya-mm3's)
+        flag, value = Q4S.reserve_flag(mib)
     else:
         return None
     set_arg(args, flag, value)
@@ -6066,6 +6916,7 @@ DISPLAY_MIB = 1536
 
 # Maya's engines as the GPU's process list names them (and the names they had before the rename)
 ENGINE_PROCESSES = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-ling", "maya-glm-helper", "strata", "strata-ds4")
+ENGINE_PROCESSES += ("maya-qwen4moe",)            # (Qwen4-35B-A3B's engine)
 
 
 def maya_engines_on(cfg: dict) -> list:
@@ -6074,7 +6925,7 @@ def maya_engines_on(cfg: dict) -> list:
     def query(what):
         try:
             return subprocess.run(["nvidia-smi", f"--query-{what}", "--format=csv,noheader,nounits"],
-                                  capture_output=True, text=True, timeout=30).stdout
+                                  capture_output=True, text=True, errors="replace", timeout=30).stdout
         except (OSError, subprocess.SubprocessError):
             return ""
     index = {}
@@ -6136,6 +6987,8 @@ def calibrate_config(cfg_path: Path) -> bool:
         return bool(qwen_draft_calibration(cfg_path) is not None)
     if config_family(cfg) == "ling":
         return reset_ling_calibration(cfg)
+    if config_family(cfg) == "qwen4moe":  # (maya-qwen4moe measures at its start and keeps it in its calibration file)
+        return reset_qwen4moe_calibration(cfg)
     if config_family(cfg) == "hy4":       # (maya-hy4 sizes its CPU lane and its expert pool by this PC at every start)
         ok(f"{HY4}: nothing to tune - its engine sizes its CPU lane and its expert pool by this PC at every start")
         return True
@@ -6295,6 +7148,64 @@ def skip_start_calibrations(cfg_path: Path, cfg: dict, why: str) -> None:
 
 
 HY4_Q4X_ENV = "HY4_Q4X"                            # maya-hy4's 4-bit expert copies: 2 / unset measured, 1 on, 0 off
+
+
+def qwen4_mtp_migrate(cfg_path: Path, cfg: dict, a=None, unattended: bool = False) -> dict:
+    """An existing Qwen4 GGUF config from before v1.2.6 (no --mtp in args, not explicitly opted out with --qwen4moe-mtp
+    builtin): wire the updated Q8_0 MTP drafter (2.0 GB, without re-downloading the model) once the engine takes --mtp.
+    Never a FITQ config: setup picks its drafter by whether the whole model fits in VRAM with the file (or as asked).
+    If the file is already on disk it is wired immediately; on an interactive start it offers the 2.0 GB download;
+    unattended / --bench starts never block or prompt."""
+    if not Q4S.is_config(cfg) or cfg.get("backend") == "intel":
+        return cfg
+    args = [str(x) for x in (cfg.get("args") or [])]
+    if Q4S.MTP_FLAG in args or Q4S.drafting_of(None, args) == "off":
+        return cfg
+    inst = cfg.get("installer") or {}
+    if inst.get("mtp_explicit"):
+        return cfg
+    model = args[args.index("--model") + 1] if "--model" in args[:-1] else None
+    if Q4S.is_fitq(inst.get("qwen4moe_quant") or "") or (model is not None and Q4S.is_fitq_file(model)):
+        return cfg                                     # (FITQ: setup picks the drafter by the VRAM rule; never at start)
+    if Q4S.MTP_FLAG not in qwen4_engine_flags():
+        return cfg
+    man = Q4S.load_manifest()
+    model_dir = Path(inst["model_dir"]) if inst.get("model_dir") else None
+    if model_dir is None:
+        mpath = Path(args[args.index("--model") + 1]) if "--model" in args[:-1] else None
+        model_dir = mpath.parent if mpath is not None else None
+    if model_dir is None:
+        return cfg
+    want = Q4S.mtp_want(man, model_dir)
+    if want is None:
+        return cfg
+    have = want.local.is_file() and want.local.stat().st_size == want.pin.size
+    if not have:
+        if unattended or getattr(a, "bench", False):
+            if not getattr(a, "bench", False):
+                say(f"  ({cfg_path.name}: an updated Q8_0 MTP drafter ({want.pin.size / 1e9:.1f} GB) is available; "
+                    f"run {ME} --setup --download-model to add it without re-downloading the model)")
+            return cfg
+        free = shutil.disk_usage(existing(want.local.parent)).free
+        if free < want.pin.size + 3e9:
+            return cfg
+        folder_hub = want.hub.rpartition("/")[0]
+        dl_meta = {"about": f"the updated MTP drafter of {QWEN4_SHOWN} (Q8_0, keeps your model shards)",
+                   "repo": want.pin.repo, "revision": want.pin.revision, "folder": folder_hub,
+                   "files": {want.local.name: want.pin.size}, "sha256": {want.local.name: want.pin.sha256},
+                   "download_gb": want.pin.size / 1e9}
+        if not offer_download(a, "the updated MTP drafter", want.local.parent, [want.local], dl_meta):
+            warn(f"{cfg_path.name}: updated MTP drafter not downloaded - keeping the model's built-in MTP block "
+                 f"({ME} --setup --qwen4moe-mtp builtin silences this offer)")
+            return cfg
+    if not want.local.is_file() or not sha256_checked(want.local, want.pin.sha256):
+        return cfg
+    out = json.loads(json.dumps(cfg))
+    out.setdefault("args", []).extend([Q4S.MTP_FLAG, str(want.local)])
+    out.setdefault("installer", {})["mtp"] = "q8"
+    cfg_path.write_text(json.dumps(N.env_out(out), indent=1), encoding="utf-8")
+    ok(f"{cfg_path.name}: using the updated Q8_0 MTP drafter ({want.local.name})")
+    return out
 
 
 def q4x_config_migrate(cfg_path: Path, cfg: dict) -> dict:
@@ -6590,7 +7501,7 @@ def needs_speed_calibration(cfg: dict) -> bool:
         return hy4_both_drafters(cfg) and not hy4_engine_drafting(cfg) and \
             (cfg.get("installer") or {}).get("drafting") == "on" and \
             "speed_calibration" not in (cfg.get("installer") or {})
-    if config_family(cfg) in ("qwen", "ik2"):         # (Inkling 2: --drafting auto, measured by its engine)
+    if config_family(cfg) in ("qwen", "ik2", "qwen4moe"):   # (Inkling 2, Qwen4: --drafting auto, measured by its engine)
         return False
     if config_family(cfg) in ("deepseek", "minimax"):  # (their DSpark drafter: measured once too)
         return CDS.has_drafter(cfg) and "speed_calibration" not in (cfg.get("installer") or {}) and             not (config_family(cfg) == "minimax" and parallel_of(cfg) > 1)   # (maya-mm3 --parallel: no drafting)
@@ -6615,6 +7526,13 @@ def speed_calibration(cfg_path: Path, why: str = "") -> bool:
         return False
     if config_family(cfg) == "qwen":                   # (CYBER-FROST: its MTP drafter or none)
         return bool(qwen_draft_calibration(cfg_path) is not None)
+    if config_family(cfg) == "qwen4moe":               # (Qwen4: --drafting auto, measured at the engine's start)
+        args = [str(x) for x in cfg.get("args") or []]
+        if "--drafting" in args[:-1] and args[args.index("--drafting") + 1] != "auto":
+            ok(f"{QWEN4_SHOWN}: no speed calibration - drafting is set by hand (--drafting "
+               f"{args[args.index('--drafting') + 1]}); {ME} --setup --drafting measure lets the engine measure it")
+            return False
+        return reset_qwen4moe_calibration(cfg)
     if config_family(cfg) == "ik2":                    # (Inkling 2: --drafting auto measures at the engine's start)
         args = cfg.get("args") or []
         if "--drafting" in args[:-1] and args[args.index("--drafting") + 1] == "auto":
@@ -6997,7 +7915,8 @@ def mixed_family(cfg: dict) -> str | None:
     (serve/mixed_gpus.py: the AMD GPU leads, the card computes experts for it), None: neither (other models)."""
     if GL.is_glm(cfg):
         return "glm"
-    return "deepseek" if config_family(cfg) == "deepseek" else None
+    fam = config_family(cfg)
+    return fam if fam in ("deepseek", "qwen4moe") else None   # (Qwen4-35B-A3B: serve/mixed_gpus.py's, not yet in)
 
 
 def mixed_why_not(cfg: dict) -> str | None:
@@ -7005,7 +7924,7 @@ def mixed_why_not(cfg: dict) -> str | None:
     fam = mixed_family(cfg)
     if fam == "glm":
         return GL.why_not(cfg)
-    if fam == "deepseek":
+    if fam in ("deepseek", "qwen4moe"):
         from serve import mixed_gpus as MG
         return MG.why_not(cfg)
     return "a DeepSeek or GLM config only"
@@ -7027,6 +7946,11 @@ def set_mixed_gpus(cfg: dict, value: str | None) -> None:
     """--mixed-gpus into the config's one key "mixed_gpus", in the layout of its model (mixed_family)."""
     if value is None:
         return
+    if mixed_family(cfg) == "qwen4moe":                # (its engine's two-GPU run is not in yet: nothing written)
+        from serve import mixed_gpus as MG
+        if not MG.READY.get("maya-qwen4moe"):
+            warn(f"--mixed-gpus: not for {QWEN4_SHOWN} yet - its engine runs on one GPU maker's cards for now")
+            return
     if mixed_family(cfg) == "glm":
         if value not in ("on", "off"):
             say(f"  (GLM has one two-GPU layout - the NVIDIA card leads: --mixed-gpus {value} is taken as on)")
@@ -7421,14 +8345,18 @@ def server_command(cfg_path: Path, a) -> tuple:
     metal = cfg.get("backend") == "metal"
     ik2 = config_family(cfg) == "ik2"                  # (maya-ik2 reads its GGUF itself: --model, no pack)
     ling = config_family(cfg) == "ling"                # (maya-ling too: --gguf, the file or its first shard)
-    flag = (("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else "--model" if ik2 else
+    q4 = config_family(cfg) == "qwen4moe"              # (maya-qwen4moe too: --model, its GGUF read in place)
+    flag = (("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else "--model" if ik2 or q4 else
             "--gguf" if ling else "--pack")            # (maya-ds4 and maya-mm3: --pack)
     pack = Path(args[args.index(flag) + 1]) if flag in args[:-1] else None       # (Metal: the first GGUF file)
     for p, what in ((Path(cfg.get("exe", "")), "the engine"),
-                    (pack, "the model's GGUF file" if metal or ik2 or ling else "the pack"),
+                    (pack, "the model's GGUF file" if metal or ik2 or ling or q4 else "the pack"),
                     (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
+    for p in Q4S.model_files(cfg) if q4 else ():       # (its other parts, the engram table, the MTP and vision files)
+        if not p.exists():
+            fail(f"{cfg_path.name}: the model's file {p.name} is missing ({p.parent})", f"run {ME} --setup to repair it")
     # a model file changed after its pack was built (pack_stale, #155): the pack's places in it are wrong
     if (ds4 or config_family(cfg) == "hy4") and pack is not None and (pack / PACK_SOURCES).exists():
         rec = {r.get("name") for r in read_json(pack / PACK_SOURCES).get("files") or []}
@@ -7443,7 +8371,7 @@ def server_command(cfg_path: Path, a) -> tuple:
         for s in shard_set(pack):
             if not s.exists():
                 fail(f"{cfg_path.name}: the model's file {s.name} is missing ({s.parent})", f"run {ME} --setup to repair it")
-    src = None if metal or ik2 else pack_source(pack)
+    src = None if metal or ik2 or q4 else pack_source(pack)
     if src is not None and src != EXL3_GGUF and all(s.exists() for s in shard_set(pack.parent / src)):
         why = pack_stale(pack, shard_set(pack.parent / src))
         if why is not None:
@@ -7485,6 +8413,8 @@ def server_command(cfg_path: Path, a) -> tuple:
     # Hy4-Flash's 4-bit expert copies: measured by the engine once its experts are warm, remembered per PC (no start of
     # its own for it any more); a verdict an earlier start's check wrote into the config is dropped for the engine's
     cfg = q4x_config_migrate(cfg_path, cfg)
+    if q4:
+        cfg = qwen4_mtp_migrate(cfg_path, cfg, a, unattended=unattended)
     args = cfg.get("args") or []
     port = a.port or cfg.get("port") or 8080
     host = a.host or cfg.get("host") or "127.0.0.1"
@@ -7499,7 +8429,12 @@ def server_command(cfg_path: Path, a) -> tuple:
         cmd += ["--gpu", str(a.gpus or a.gpu)]
     from serve.server import web_ui_setting            # ("web_ui": false: an API-only server, no page to open - #1089)
     web = web_ui_setting(cfg)
-    if web and (WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+    # MAYA_NO_OPEN in {1,true,yes,on} (env, config env block, or config key) suppresses --open while keeping the web UI
+    no_open_raw = os.environ.get("MAYA_NO_OPEN")
+    if no_open_raw is None or not str(no_open_raw).strip():
+        no_open_raw = (cfg.get("env") or {}).get("MAYA_NO_OPEN", cfg.get("MAYA_NO_OPEN"))
+    no_open = str(no_open_raw or "").strip().lower() in {"1", "true", "yes", "on"}
+    if web and not no_open and (WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         cmd.append("--open")                           # a desktop: the browser opens when the model is ready
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else None
@@ -7551,6 +8486,9 @@ def server_command(cfg_path: Path, a) -> tuple:
     elif config_family(cfg) == "qwen":
         say("  Loading takes a few minutes: the engine places the most-used experts in VRAM, the next ones in RAM as far")
         say("  as the free RAM goes (MAYA_EXPERT_RAM_GB caps it) and reads the rest from the SSD when they are routed.")
+    elif q4:
+        for line in Q4S.load_line(cfg):
+            say("  " + line)
 
     elif ds4:
         say("  Loading takes a few minutes: the engine places the experts in VRAM by how often they are used, copies the")
@@ -7707,6 +8645,8 @@ REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm st
                           r"^(?:prompt|decode): \d+ tokens in |^decode per token:|^decode (?:reads|left out)|^dspark|"
                           # maya-mm3's: where the model went (its --serve start) and each answer's prompt / decode speed
                           r"^maya-mm3:|^maya mm3 serve: (?:prompt|DSpark) |^maya-hy4:|^maya-ling:|^ling |"
+                          # maya-qwen4moe's: where the model went and each answer's prompt / decode speed
+                          r"^maya-qwen4moe:|^qwen4moe serve: |"
                           # the Monitor's GPU readings: a reading that failed, a reader that stopped and why
                           r"^\[maya\] (?:a GPU reading failed|the GPU readings)",
                           re.I)
@@ -7921,7 +8861,8 @@ def bench_exe(cfg: dict) -> Path:
     """Which engine binary a HIP config's --bench should relaunch - config_family(cfg)'s target, through the same
     exe_for_target every build step uses, so this can't drift out of sync with either."""
     return exe_for_target({"deepseek": "maya-ds4", "minimax": "maya-mm3", "hy4": "maya-hy4",
-                           "ik2": "maya-ik2", "ling": "maya-ling"}.get(config_family(cfg), "maya"))
+                           "ik2": "maya-ik2", "ling": "maya-ling", "qwen4moe": "maya-qwen4moe"}.get(config_family(cfg),
+                                                                                                 "maya"))
 
 
 
@@ -7959,6 +8900,15 @@ def bench_chat(family: str, tokenizer_dir: Path):
         return "<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>{}<|role_end|><role>ASSISTANT</role>\n<think></think>".format
     if family == "qwen":       # (Qwen's turns, the think block closed: the answer itself)
         return "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".format
+    if family == "qwen4moe":   # (Qwen4: its template with thinking off - the effort system turn, <think></think>)
+        from serve.frontend import ChatTemplate
+        path = Path(tokenizer_dir) / "chat_template.jinja"
+        try:
+            tpl = ChatTemplate(path if path.exists() else Q4S.TEMPLATE)
+            tpl.render([{"role": "user", "content": "x"}], enable_thinking=False)
+        except Exception:  # noqa: BLE001 - a template the server's renderer does not take: the same turns, written out
+            return Q4S.thinking_off
+        return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False)
     return "[gMASK]<sop><|user|>\n{}<|assistant|>\n</think>".format
 
 
@@ -8007,6 +8957,27 @@ def bench_prompt_text(ref: str | None = None) -> str:
     return "\n\n".join(git("show", f"{ref}:{n}") for n in MB.prompt_text_files(names))
 
 
+def wait_quiet(backend: str, gpus, wait_min: float, note: str, lock_ok: bool) -> list:
+    """The quiet-machine check of the speed standard, for this backend: tools/maya_bench.py's, except that the CPU
+    backend waits only for the CPU load, the hot flag and the run-wide lock - another program on a GPU does not slow a
+    CPU number, and a release check on a Windows PC whose card is drawing the desktop must be able to take one. The
+    lock stays in, so a CPU check and a GPU benchmark still cannot overlap; it is why a CPU run waits here. The notes
+    are said by maya_bench.wait_quiet itself for every other backend."""
+    if backend != "cpu":
+        return MB.wait_quiet(backend, gpus, wait_min, say, lock_ok=lock_ok)
+    t_end, told = time.time() + wait_min * 60, None
+    while True:
+        why = [x for x in MB.machine_quiet(backend, gpus, note, lock_ok)
+               if x.startswith("GPU lock") or not x.startswith("GPU ")]
+        if not why or time.time() >= t_end:
+            return why
+        kind = [re.sub(r"[\d.]+", "#", x) for x in why]
+        if kind != told:
+            say("  waiting for a quiet machine: " + "; ".join(why))
+            told = kind
+        time.sleep(15)
+
+
 def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int = 2, wait_min: float = 10.0,
           lock_ok: bool = False, tokens_file: Path | None = None, text_ref: str | None = None,
           smoke: bool = False) -> int:
@@ -8047,7 +9018,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     if lock_ok:
         for p, who in MB.held_locks(MB.lock_names(backend, gpus)):
             say(f"  using the GPU lock already held ({p}: {who or 'no note'}); it stays as it is")
-    why = MB.wait_quiet(backend, gpus, wait_min, say, lock_ok=lock_ok)
+    why = wait_quiet(backend, gpus, wait_min, note, lock_ok)
     if why:
         fail("this machine is not quiet enough for a speed number: " + "; ".join(why),
              f"wait for it (or give it longer: {ME} --bench --bench-wait <minutes>), then run --bench again")
@@ -8055,9 +9026,12 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     try:
         locks = MB.take_locks(backend, gpus, note, held_ok=lock_ok)
     except RuntimeError as e:                    # (another run that found it quiet in the same second took one first)
-        fail(f"this machine is not quiet enough for a speed number: {e}", "run --bench again")
+        fail(f"the speed standard's lock is taken: {e}", "run --bench again")
     try:
-        tok = ST.Tokenizer.from_dir(tp)
+        from serve.qwen4_tokenizer import load_tokenizer as load_qwen4_tokenizer
+        tok = load_qwen4_tokenizer(tp)           # Qwen4 (tokenizer.json pre "qwen4"): serve/qwen4_tokenizer.py
+        if tok is None:
+            tok = ST.Tokenizer.from_dir(tp)
         ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else 32768
         fmt = bench_chat(config_family(cfg), tp)   # (each family's own chat format, thinking off - #416, #549)
         chats = [tok.encode(fmt(q), parse_special=True) for q in BENCH_TOPICS]
@@ -8065,15 +9039,16 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             prompts, warm, chats = {}, chats[-1], chats[:MB.SMOKE_ANSWERS]
         else:
             prompts, warm = MB.plan_prompts(tok.encode(bench_prompt_text(text_ref)), ctx)
-        start = lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(ROOT), ROOT / f"maya-bench{tag}.log")  # noqa
+        start = lambda c, cmd, env, tag: (cmd, MB.cold_env(env), c.get("cwd") or str(ROOT), ROOT / f"maya-bench{tag}.log")  # noqa
         here = start(cfg, [cfg["exe"], "--serve"] + SV.engine_args(cfg), SV.child_env(cfg), "")
-        found = S.amd_gpus() if backend == "hip" else S.intel_gpus() if backend == "intel" else S.gpus()
+        found = [] if backend == "cpu" else S.amd_gpus() if backend == "hip" else S.intel_gpus() \
+            if backend == "intel" else S.gpus()
         if gpus:
             by_index = {g["index"]: g for g in found}
             found = [by_index[i] for i in gpus if i in by_index]
         if backend == "intel":                   # (the card the engine runs on: a discrete Arc, never the processor's own)
             found = [g for g in found if g.get("discrete")][:1] or S.intel_verdict(S.intel_gpus())[0][:1]
-        gpu_text, driver = MB.gpu_summary(backend, found)
+        gpu_text, driver = ("CPU", "") if backend == "cpu" else MB.gpu_summary(backend, found)
         base = {"machine": socket.gethostname().split(".")[0], "gpus": gpu_text, "driver": driver,
                 "model": bench_model_name(cfg), "date": time.strftime("%Y-%m-%d")}
         choices = MB.choice_files(ROOT, cfg) if tokens_file else {}   # (the saved per-PC choices this run starts from)
@@ -8156,7 +9131,9 @@ def bench_text(version, cfg_path, cfg, ctx, gpu_text, res, drafting, runs, t_qui
              f"decode (writing the answer): median {MB.fmt_stats(res['decode'])} tokens/s over "
              f"{len(res['answers']) - res['short']} answers of {MB.DECODE_TOKENS} tokens (greedy, thinking off)" +
              (f"; {res['short']} ended early, left out" if res["short"] else "")]
+    reused_any = any(r.get("reused") for r in runs)
     lines += [f"prompt reading: {n // 1024}K tokens, median {MB.fmt_stats(s, 0)} tokens/s"
+              + (" (prompt reuse seen: not cold)" if reused_any else "")
               for n, s in sorted(res["prompt"].items())]
     lines.append(f"wall time: quiet check {t_quiet:.0f} s, {MB.phase_line(runs)}; all {time.time() - t_all:.0f} s")
     return lines
@@ -8220,9 +9197,11 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
                                         config_family(cfg))
         if cfg.get("backend") == "intel" and drafting == "drafting auto":   # (auto: plain decoding there)
             drafting = "no drafting"
+        cnote = "; ".join(x for x in (f"A/B {rounds} rounds",
+                                      "prompt reuse seen" if any(r.get("reused") for r in runs[side]) else "") if x)
         records.append(MB.record_line(dict(base, config=bench_config_text(cfg, ctx, drafting),
                                            commit=MB.commit_of(root), version=ver, decode=res[side]["decode"],
-                                           prompt=res[side]["prompt"], note=f"A/B {rounds} rounds")))
+                                           prompt=res[side]["prompt"], note=cnote)))
         lines += [f"{side} build {names[side]}: {root}"] + [
             "  " + x for x in bench_text(ver, cfg_path, cfg, ctx, gpu_text, res[side], drafting, runs[side],
                                          t_quiet, t_all)[2:]]
@@ -8266,7 +9245,8 @@ def setup_screen(a, asks: bool = True) -> bool:
         return False
     say("  Preparing the setup's screen (Textual, from third_party/wheels: nothing is downloaded) ...")
     r = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-index",
-                        "--find-links", str(TUI_WHEELS), f"textual=={want}"], capture_output=True, text=True)
+                        "--find-links", str(TUI_WHEELS), f"textual=={want}"], capture_output=True, text=True,
+                       errors="replace")
     if r.returncode != 0:
         why = (r.stderr or r.stdout).strip().splitlines()
         warn("the setup's screen could not be installed, so the setup runs in plain text" +
@@ -8386,7 +9366,7 @@ def _set_up(a, prev: dict) -> Path | None:
     if intel and not a.model and not (a.model_dir or a.gguf_dir or a.draft):
         a.model = choose_intel_model(a, prev)          # (Inkling 2 Mini, or GLM-5.3-Flash Maya-XS as an experiment)
     family = choose_family(a, prev)
-    if intel and (family != "ik2" or ik2_small(a)) and not intel_glm_asked(a, family) and family != "hy4":
+    if intel and not intel_runs(a, family):            # (Inkling 2 Mini, Qwen4-35B-A3B, GLM-5.3-Flash Maya-XS, Hy4-Flash)
         fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
     if intel and family == "glm":                      # (said before anything is checked or built)
         if getattr(a, "parallel", None) and int(a.parallel) > 1:
@@ -8413,6 +9393,8 @@ def _set_up(a, prev: dict) -> Path | None:
         return set_up_ik2(a, prev)
     if family == "ling":
         return set_up_ling(a, prev)
+    if family == "qwen4moe":
+        return set_up_qwen4moe(a, prev)
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
@@ -8467,6 +9449,13 @@ def _set_up(a, prev: dict) -> Path | None:
     ok("drafting: off on Intel GPUs for now (plain decoding)" if intel else
        g53_drafting_line(pc, choice, draft) if g53_choice(choice) else
        "drafting: " + ("a DFlash2 drafter (downloaded with the model)" if draft == "dflash2" else "the MTP block"))
+    if choice[0] == "download":
+        m_pre = glm_downloads()[choice[1]]
+        d_pre = intel_model_dir(a) or download_dir(models, choice[1])
+        if not preflight_download(a, choice[1], d_pre, local_shards(m_pre, d_pre), m_pre, exe=EXE):
+            return None
+    else:
+        check_build_disk_space(EXE, bool(getattr(a, "rebuild", False)))
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama)                    # 4
     mixed_builds(a, pc, llama, "maya")                 # (an NVIDIA card beside an AMD GPU: its engine too)
@@ -8548,8 +9537,193 @@ def _set_up(a, prev: dict) -> Path | None:
 
 
 # ------------------------------------------------------------------------------------------------ DeepSeek-V4.1-Flash
+def ds4_is_1214(quant: str | None) -> bool:
+    """Whether a DeepSeek quant key belongs to DeepSeek-V4.1-Flash-1214 (separate repo, weights, tables, drafter, vision)."""
+    return str(quant or "") in DS4_1214_QUANTS
+
+
+def ds4_1214_ud(quant: str | None) -> bool:
+    """Whether a DeepSeek quant key is one of unsloth's GGUFs of DeepSeek-V4.1-Flash-1214 (download_1214.json's
+    "unsloth")."""
+    return str(quant or "") in DS4_1214_UD
+
+
+def ds4_1214_ud_entry(quant: str) -> dict:
+    """download_1214.json's "unsloth" entry of a variant (its files, "table", "about", "memory_gb"), {} if none."""
+    return ((read_json(DS4_1214_MANIFEST).get("unsloth") or {}).get("quants") or {}).get(DS4_1214_UD.get(quant, "")) or {}
+
+
+def ds4_1214_ud_offered() -> list:
+    """The unsloth 1214 variants the setup's list shows (DS4_1214_UD_LISTED) whose pins and Maya's side files (the
+    tables, drafter and vision tower) are ready."""
+    un = read_json(DS4_1214_MANIFEST).get("unsloth") or {}
+    side = un.get("side") or {}
+    if not _ds4_pin_ready(side.get("revision"), (side.get("tables") or {}).get("files")):
+        return []
+    return [k for k in DS4_1214_UD_LISTED if _ds4_pin_ready(un.get("revision"), ds4_1214_ud_entry(k).get("files"))]
+
+
+def ds4_1214_ud_span() -> str:
+    """unsloth's 1214 GGUFs the list shows, as a span: "UD-IQ1_S to UD-Q8_K_XL" (one: its name)."""
+    names = [DS4_1214_UD[k] for k in ds4_1214_ud_offered()]
+    return names[0] if len(names) == 1 else f"{names[0]} to {names[-1]}" if names else ""
+
+
+def ds4_1214_side(part: str) -> dict | None:
+    """One of Maya's files an unsloth 1214 variant is set up with (download_1214.json's unsloth / "side"): "tables"
+    (Maya's Q6_K n-gram tables), "drafter" or "vision", in offer_download's form ("json": the drafter's .json), or
+    None while it is not pinned."""
+    side = (read_json(DS4_1214_MANIFEST).get("unsloth") or {}).get("side") or {}
+    sec = side.get(part) or {}
+    if not _ds4_pin_ready(side.get("revision"), sec.get("files")):
+        return None
+    files = {Path(k).name: v for k, v in sec["files"].items()}
+    about = {"tables": f"Maya's Q6_K n-gram (Engram) tables of {DS4_1214} (the two Maya-XS shards that hold only them), "
+                       "read instead of the publisher's own table shard",
+             "drafter": f"{DS4_1214}'s DSpark drafter ({sec.get('about', 'its experts in 2 bits')}), from Maya's repo",
+             "vision": f"{DS4_1214}'s vision tower (it lets the model read pictures), from Maya's repo"}[part]
+    m = {"about": about, "format": "ds4-" + {"tables": "engram", "drafter": "drafter", "vision": "vision"}[part],
+         "repo": side["repo"], "revision": side["revision"], "folder": Path(next(iter(sec["files"]))).parent.as_posix(),
+         "files": {k: v[0] for k, v in files.items()}, "sha256": {k: v[1] for k, v in files.items()},
+         "download_gb": sum(v[0] for v in files.values()) / 1e9}
+    if part == "drafter":
+        m["json"] = sec.get("json") or next(k for k in files if k.endswith(".json"))
+    return m
+
+
+def ds4_1214_tables_gb() -> float:
+    """GB of Maya's 1214 Q6_K n-gram tables (what an unsloth 1214 variant reads in place of its own table shard)."""
+    t = ds4_1214_side("tables")
+    return t["download_gb"] if t else 0.0
+
+
+def ds4_1214_tables_there(d: Path, models: Path) -> bool:
+    """Whether a whole copy of Maya's 1214 Q6_K tables is on this PC for a variant in d (its Engram-Q6_K folder, or a
+    Maya-XS 1214 set up in <models> on the same drive, linked then), by the files' sizes."""
+    m = ds4_1214_side("tables")
+    if m is None:
+        return False
+    for where in (d.parent / "Engram-Q6_K", models / f"{DS4_1214}-Maya-GGUF" / DS4_QUANTS["1214-maya-xs"]):
+        try:
+            if all((where / f).stat().st_size == n for f, n in m["files"].items()) and (
+                    where == d.parent / "Engram-Q6_K" or os.stat(where).st_dev == os.stat(existing(d)).st_dev):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def ds4_1214_tables_step(a, d: Path, models: Path) -> Path | None:
+    """Maya's Q6_K n-gram tables of DeepSeek-V4.1-Flash-1214 for an unsloth variant in d (its own table shard left
+    out): in <d's parent>/Engram-Q6_K, shared by every variant - there already (whole, sha256-checked), else
+    hard-linked from a Maya-XS 1214 set up in <models> on the same drive (no second copy), else downloaded from Maya's
+    1214 repo.  The folder, or None when it was not downloaded."""
+    m = ds4_1214_side("tables")
+    if m is None:
+        fail(f"{DS4_1214_MANIFEST.name}: Maya's 1214 n-gram tables are not pinned",
+             "restore it (git checkout tools/ds4/download_1214.json)")
+    e = d.parent / "Engram-Q6_K"
+    files = m["files"]
+
+    def whole(where: Path) -> bool:
+        return all((where / f).is_file() and (where / f).stat().st_size == n for f, n in files.items())
+
+    def checked() -> bool:
+        return all(sha256_checked(e / f, m["sha256"][f]) for f in files)
+
+    if not whole(e):
+        src = models / f"{DS4_1214}-Maya-GGUF" / DS4_QUANTS["1214-maya-xs"]   # (Maya-XS's own shards 4 and 5)
+        if src != e and whole(src):
+            try:
+                e.mkdir(parents=True, exist_ok=True)
+                for f in files:
+                    if not (e / f).exists():
+                        os.link(src / f, e / f)
+                ok(f"the n-gram (Engram) tables: Maya's Q6_K, linked from {src} (no second copy) into {e}")
+            except OSError as x:
+                warn(f"the n-gram tables of {src} could not be linked into {e} ({x}): downloaded instead")
+    shards = [e / f for f in files]
+    if any(file_incomplete(m, s) for s in shards) and not offer_download(a, "the n-gram tables", e, shards, m):
+        return None
+    if not checked():
+        fail(f"{e}: the n-gram tables do not match their published sha256", "delete them and run the setup again")
+    ok(f"the n-gram (Engram) tables: Maya's Q6_K, {e} ({m['download_gb']:.1f} GB, read from the SSD)")
+    return e
+
+
+def choose_ds4_1214_quant(a, prev: dict) -> str:
+    """DeepSeek-V4.1-Flash-1214's files: Maya's Maya-XS first, recommended and the default whatever the PC (the owner,
+    15 Dec 2026), then unsloth's GGUFs the list shows (DS4_1214_UD_LISTED; one set up before too).  A PC with another
+    1214 file set up keeps it as the default (Maya-XS still marked recommended).  Before Maya-XS is published: unsloth's
+    alone, none marked, the default the largest that fits this PC's VRAM + RAM (fit_recommendation), and a line that
+    says Maya-XS comes."""
+    before = (prev.get("installer") or {}).get("ds4_quant")
+    xs = ds4_maya_published("1214-maya-xs")
+    keys = (["1214-maya-xs"] if xs else []) + ds4_1214_ud_offered()
+    if before in DS4_1214_QUANTS and before not in keys:   # (set up before: kept in the list)
+        keys.append(before)
+    if getattr(a, "backend", None) == "intel":         # (an Arc card: the quants run there - INTEL_DS4_QUANTS)
+        keys = [k for k in keys if k in INTEL_DS4_QUANTS]
+        if not keys:                                   # (its files not pinned in this copy of Maya yet)
+            fail(f"{Q.shown('deepseek', INTEL_DS4_QUANTS[0])}, the DeepSeek quant Maya runs on Intel, is not ready to "
+                 "download in this version of Maya yet", f"update Maya, then run {ME} --backend intel --setup again")
+    if not keys:
+        fail(f"{DS4_1214}: no files are pinned yet", f"run the setup with --ds4-quant (one of {', '.join(DS4_1214_UD)})")
+    if len(keys) == 1:
+        return keys[0]
+    gpus = setup_gpus(a)
+    try:
+        ram = mem_gb()[0]
+    except Exception:  # noqa: BLE001 - the RAM does not read: the usual pick
+        ram = 0.0
+    sizes = {k: ds4_memory_gb(k) for k in keys}
+    rec = "1214-maya-xs" if xs else None
+    fits = fit_recommendation(sizes, gpus, ram, ds4_kv_gb(DS4_DEFAULT_CONTEXT, len(gpus)), None)
+    tables = ds4_1214_tables_gb()
+    rows = []
+    for k in keys:
+        if k == "1214-maya-xs":
+            gb, about = ds4_gguf_model(k)["download_gb"], ("Maya's own quant: experts in ~1.6 bits, dense Q6_K, n-gram "
+                                                            "tables Q6_K, its own 2-bit drafter, ~121 GB in memory")
+        else:
+            mk = ds4_gguf_model(k)
+            gb = mk["download_gb"] - mk["files"].get(ds4_own_table(k) or "", 0) / 1e9 + tables
+            about = (f"unsloth's GGUF: {ds4_1214_ud_entry(k).get('about', '').split(';')[0]}; about "
+                     f"{sizes[k]:.0f} GB of VRAM + RAM hold it, plus Maya's {tables:.0f} GB of n-gram tables read from "
+                     "the SSD")
+        rows.append((Q.shown("deepseek", k, gb), "recommended" if k == rec else None, about))
+    default = before if before in keys else rec or fits
+    intro = ["The GGUFs run on any NVIDIA GPU from Volta (V100) on and on AMD, whatever the memory: the experts that do "
+             "not fit in VRAM are read from RAM and the SSD."]
+    if not xs:
+        intro.append("Maya's own Maya-XS (~121 GB in memory) is not published yet: run the setup again once it is.")
+    return keys[choose(f"Which files of {DS4_1214}?", intro, rows, keys.index(default), a.yes or a.check)]
+
+
+def _ds4_pin_ready(revision: str | None, files: dict | None) -> bool:
+    """Whether a manifest section has a real pinned revision and non-placeholder [size, sha256] entries."""
+    rev = str(revision or "").strip()
+    if not rev or rev.upper().startswith("TBD") or not isinstance(files, dict) or not files:
+        return False
+    for v in files.values():
+        if not (isinstance(v, (list, tuple)) and len(v) >= 2):
+            return False
+        size, sha = v[0], str(v[1] or "").strip()
+        if not isinstance(size, int) or size <= 0 or len(sha) != 64 or sha.upper().startswith("TBD"):
+            return False
+        try:
+            int(sha, 16)
+        except ValueError:
+            return False
+    return True
+
+
 def ds4_maya_published(quant: str) -> bool:
-    """Whether Maya's quant of DeepSeek has its files in download_gguf.json (they are listed once uploaded)."""
+    """Whether Maya's quant of DeepSeek has its pinned files ready (1017: download_gguf.json; 1214: download_1214.json)."""
+    if ds4_is_1214(quant):
+        man = read_json(DS4_1214_MANIFEST)
+        q = (man.get("quants") or {}).get(DS4_QUANTS[quant]) or {}
+        return _ds4_pin_ready(man.get("revision"), q.get("files"))
     q = ((read_json(DS4_GGUF_MANIFEST).get("maya") or {}).get("quants") or {}).get(DS4_QUANTS[quant]) or {}
     return bool(q.get("files"))
 
@@ -8558,6 +9732,28 @@ def ds4_gguf_model(quant: str) -> dict:
     """A GGUF of DeepSeek as a MODELS entry (offer_download's form): its shards, sizes, sha256, repo folder - unsloth's,
     Maya's (the Engram tables in its own shards) or orcarouter's abliterated one ("gated": its download sends a token) -
     and "earlier": the layouts its files had before, each in the same form (ds4_earlier)."""
+    if ds4_1214_ud(quant):                             # (unsloth's 1214 GGUFs: their own repo and revision)
+        un = read_json(DS4_1214_MANIFEST).get("unsloth") or {}
+        q = ds4_1214_ud_entry(quant)
+        if not _ds4_pin_ready(un.get("revision"), q.get("files")):
+            fail(f"{DS4_1214_MANIFEST} is missing or damaged", "restore it (git checkout tools/ds4/download_1214.json)")
+        files = {Path(k).name: v for k, v in q["files"].items()}
+        return {"about": f"{DS4_1214} as unsloth's {DS4_QUANTS[quant]} GGUF ({q.get('about', '')})", "format": "ds4-gguf",
+                "repo": un["repo"], "revision": un["revision"], "folder": DS4_QUANTS[quant],
+                "files": {k: v[0] for k, v in files.items()}, "sha256": {k: v[1] for k, v in files.items()},
+                "download_gb": sum(v[0] for v in files.values()) / 1e9, "earlier": [], "tables": []}
+    if ds4_is_1214(quant):
+        man = read_json(DS4_1214_MANIFEST)
+        q = (man.get("quants") or {}).get(DS4_QUANTS[quant]) or {}
+        if not _ds4_pin_ready(man.get("revision"), q.get("files")):
+            fail(f"{DS4_1214} {DS4_QUANTS[quant]} is not pinned yet (placeholders in {DS4_1214_MANIFEST.name})",
+                 "run tools/ds4/fill_ds1214_pins.py after the Hugging Face upload")
+        about = f"{DS4_1214} {DS4_QUANTS[quant]}, Maya's quant ({q.get('about', 'experts in ~1.6 bits, dense Q6_K, n-gram Q6_K')})"
+        files = {Path(k).name: v for k, v in q["files"].items()}
+        return {"about": about, "format": "ds4-gguf", "repo": man["repo"], "revision": man["revision"],
+                "folder": DS4_QUANTS[quant],
+                "files": {k: v[0] for k, v in files.items()}, "sha256": {k: v[1] for k, v in files.items()},
+                "download_gb": sum(v[0] for v in files.values()) / 1e9, "earlier": [], "tables": []}
     man = read_json(DS4_GGUF_MANIFEST)
     gated = False
     if quant in DS4_ABL:
@@ -8755,10 +9951,23 @@ def ds4_maya_drafter_model() -> dict | None:
 
 
 def ds4_quant_drafter(quant: str) -> dict | None:
-    """A Maya quant's own DSpark drafter (download_gguf.json's maya / quants / <quant> / "drafter": e.g. Maya-XS's, its
-    experts in 2 bits) as offer_download's form plus "json" (its .json's name in dspark/), or None: the shared one."""
+    """A Maya quant's own DSpark drafter (download_gguf.json's maya / quants / <quant> / "drafter", or
+    download_1214.json for 1214: e.g. Maya-XS's, its experts in 2 bits) as offer_download's form plus "json" (its
+    .json's name in dspark/), or None: the shared one."""
+    if ds4_1214_ud(quant):                             # (unsloth's 1214 GGUFs: Maya's 1214 drafter)
+        return ds4_1214_side("drafter")
     if quant not in DS4_MAYA:
         return None
+    if ds4_is_1214(quant):
+        man = read_json(DS4_1214_MANIFEST)
+        dr = ((man.get("quants") or {}).get(DS4_QUANTS[quant]) or {}).get("drafter") or {}
+        if not dr.get("json") or not _ds4_pin_ready(man.get("revision"), dr.get("files")):
+            return None
+        files = {Path(k).name: v for k, v in dr["files"].items()}
+        return {"about": f"{Q.shown('deepseek', quant)}'s DSpark drafter ({dr.get('about', 'its own formats')})",
+                "format": "ds4-drafter", "repo": man["repo"], "revision": man["revision"], "folder": "dspark",
+                "files": {k: v[0] for k, v in files.items()}, "sha256": {k: v[1] for k, v in files.items()},
+                "download_gb": sum(v[0] for v in files.values()) / 1e9, "json": dr["json"]}
     my = read_json(DS4_GGUF_MANIFEST).get("maya") or {}
     dr = ((my.get("quants") or {}).get(DS4_QUANTS[quant]) or {}).get("drafter") or {}
     if not dr.get("files") or not dr.get("json"):
@@ -8775,6 +9984,17 @@ def ds4_drafter_step(a, d: Path, quant: str | None = None) -> bool:
     the GGUF path's formats (tools/ds4/drafter_pack.py: dspark.bin) - its three shards are removed after that.  A quant
     with its own drafter (ds4_quant_drafter) gets that one instead.  False: not there (not downloaded): the model runs
     without it."""
+    if ds4_is_1214(quant):
+        own = ds4_quant_drafter(quant)
+        if own is None:
+            warn(f"the {DS4_1214} DSpark drafter is not pinned yet: the model runs without it")
+            return False
+        want = [d / n for n in own["files"]]
+        if any(file_incomplete(own, f) for f in want) and not offer_download(a, "the DSpark drafter", d, want, own):
+            warn("the DSpark drafter was not downloaded: the model runs without it")
+            return False
+        ok(f"the DSpark drafter: {d / own['json']}")
+        return True
     own = ds4_quant_drafter(quant) if quant else None
     if own is not None:
         want = [d / n for n in own["files"]]
@@ -8879,7 +10099,24 @@ def ds4_vision_blocker(pc: dict) -> str | None:
     return None
 
 
-def ds4_vision_step(a, pc: dict, d: Path, mmproj: bool = False, v: Path | None = None) -> bool:
+def ds4_vision_1214_model(quant: str | None = None) -> dict | None:
+    """DeepSeek-V4.1-Flash-1214's pre-packed vision tower (vision.bin + vision.json in our 1214 HF repo), or None
+    while its pins in download_1214.json are still placeholders (an unsloth variant: the "side" pins)."""
+    if ds4_1214_ud(quant):
+        return ds4_1214_side("vision")
+    man = read_json(DS4_1214_MANIFEST)
+    vis = man.get("vision") or {}
+    if not _ds4_pin_ready(man.get("revision"), vis.get("files")):
+        return None
+    files = {Path(k).name: v for k, v in vis["files"].items()}
+    return {"about": f"{DS4_1214}'s vision tower (it lets the model read pictures), from Maya's repo",
+            "format": "ds4-vision", "repo": man["repo"], "revision": man["revision"], "folder": "vision",
+            "files": {k: v[0] for k, v in files.items()}, "sha256": {k: v[1] for k, v in files.items()},
+            "download_gb": sum(v[0] for v in files.values()) / 1e9}
+
+
+def ds4_vision_step(a, pc: dict, d: Path, mmproj: bool = False, v: Path | None = None,
+                    quant: str | None = None) -> bool:
     """Step 7 for a GGUF: the vision tower in ds4_vision_dir(d) - downloaded when it is not there (shard 1 of
     DeepSeek's checkpoint, 0.97 GB, and its config.json), then made the GGUF path's file (tools/ds4/vision_pack.py:
     vision.bin, with the picture markers read from shard 2 by a 30 KB range request); the shard is removed after
@@ -8903,6 +10140,22 @@ def ds4_vision_step(a, pc: dict, d: Path, mmproj: bool = False, v: Path | None =
     if not os.access(existing(v), os.W_OK):
         warn(f"{existing(v)} is not writable: no vision tower, the model reads text only")
         return False
+    if ds4_is_1214(quant):
+        m = ds4_vision_1214_model(quant)
+        if m is None:
+            warn(f"the {DS4_1214} vision tower is not pinned yet: the model reads text only")
+            return False
+        files = [v / n for n in m["files"]]
+        if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the vision tower", v, files, m):
+            warn("the vision tower was not downloaded: the model reads text only")
+            return False
+        for f in files:
+            if not sha256_checked(f, m["sha256"][f.name]):
+                f.unlink(missing_ok=True)
+                fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
+        ok(f"the vision tower: {v / 'vision.bin'} (its weights in RAM; no VRAM between pictures - about 320 MB of the first "
+           "GPU's while one is read; the server resizes the pictures)")
+        return True
     m = ds4_vision_model(mmproj)
     files = [v / n for n in m["files"]]
     if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the vision tower", v, files, m):
@@ -8934,8 +10187,12 @@ def choose_ds4_quant(a, prev: dict) -> str:
     """--ds4-quant, else the one set up before, else asked (the GGUF at Q8 recommended)."""
     if getattr(a, "ds4_quant", None):
         return ds4_abl_recommended(getattr(a, "backend", None) == "hip") if a.ds4_quant == DS4_ABL_ALIAS else a.ds4_quant
+    if getattr(a, "backend", None) == "intel":         # (an Arc card runs the 1214 Maya-XS alone: INTEL_DS4_QUANTS)
+        a.ds4_1214 = True
+    if getattr(a, "ds4_1214", False):
+        return choose_ds4_1214_quant(a, prev)          # (DeepSeek-V4.1-Flash-1214's files: its own list)
     hip = getattr(a, "backend", None) == "hip"
-    maya = [k for k in DS4_MAYA if ds4_maya_published(k)]
+    maya = [k for k in DS4_MAYA if ds4_maya_published(k) and not ds4_is_1214(k)]   # (1214's: its own list)
     # the EXL3 quants where they run: NVIDIA V100 or newer (compute capability 7.0+), and AMD (as GLM's EXL3 quants
     # there) - a PC whose NVIDIA GPUs are all older is not offered them (nvidia-smi silent: offered, the
     # PC check says)
@@ -8946,7 +10203,7 @@ def choose_ds4_quant(a, prev: dict) -> str:
     exl3_ok = hip or not ccs or max(ccs) >= DS4_MIN_CC
     before = (prev.get("installer") or {}).get("ds4_quant")
     keys = maya + list(DS4_ABL) + list(DS4_UD_LISTED) + [
-        k for k in DS4_QUANTS if k not in DS4_MAYA + DS4_ABL + DS4_UD_LISTED and (exl3_ok or k not in DS4_EXL3)
+        k for k in DS4_QUANTS if k not in DS4_MAYA + DS4_ABL + DS4_UD_LISTED + tuple(DS4_1214_UD) and (exl3_ok or k not in DS4_EXL3)
                                    and (k not in DS4_BY_HAND + DS4_UD or k == before)]   # (a chosen-by-hand one: only where it is installed)
     abl = ds4_abl_recommended(hip)
     # Maya's quants by this PC's VRAM + RAM (fit_recommendation): no larger than Maya-S (the first listed), the cache
@@ -8972,7 +10229,9 @@ def choose_ds4_quant(a, prev: dict) -> str:
     for k in ("exl3-3.5", "exl3-2.25"):   # (each one's whole download, from its own manifest)
         if k in keys:
             gb[k] = ds4_model(k)["download_gb"]
-    about = {"maya-s": "Maya's quant: experts in 2-3 bits, the most of it in memory",
+    about = {"1214-maya-xs": "DeepSeek-V4.1-Flash-1214 Maya-XS: experts in ~1.6 bits, dense Q6_K, n-gram tables Q6_K "
+                             "(5-shard split), ~121 GB in memory",
+             "maya-s": "Maya's quant: experts in 2-3 bits, the most of it in memory",
              "maya-m": "Maya's quant: experts in 3.4 bits, closer to the original",
              "maya-xs": "Maya's smallest quant: experts in ~1.6 bits, the whole model in a 128 GB PC's memory",
              "gguf-q8": ("unsloth's GGUF, the closest to the original model (DeepSeek's own formats: dense weights BF16, "
@@ -9003,7 +10262,7 @@ def choose_ds4_quant(a, prev: dict) -> str:
     about["gguf-iq3_s"] = ("unsloth's UD-IQ3_S: close to Q8's quality (KLD 0.061 vs Q8's 0.047; Maya-S 0.119), about 262 GB of "
                            "VRAM + RAM plus the 161 GB n-gram tables read from the SSD; for PCs with about 270 GB or more of "
                            "VRAM + RAM - below that it reads experts from the disk and gets slow")
-    label = {k: (Q.shown("deepseek", k, gb.get(k)), about[k]) for k in DS4_QUANTS}
+    label = {k: (Q.shown("deepseek", k, gb.get(k)), about[k]) for k in DS4_QUANTS if k in about}
     pick = choose(f"Which files of {DS4}?", ["The GGUFs run on any NVIDIA GPU from Volta (V100) on and on AMD, whatever "
                                              "the memory: the experts that do not", "fit in VRAM are read from RAM and "
                                              "the SSD. The EXL3 quants need a V100 or newer, or AMD, and "
@@ -9020,6 +10279,13 @@ def ds4_memory_gb(quant: str) -> float:
     else the GGUF's files (unsloth's); DS4_MEMORY_GB when the manifest lists none."""
     if quant in DS4_EXL3:
         return float(DS4_EXL3[quant]["memory_gb"])
+    if ds4_1214_ud(quant):                             # (its files but its own table shard)
+        q = ds4_1214_ud_entry(quant)
+        return float(q.get("memory_gb") or sum(v[0] for v in (q.get("files") or {}).values()) / 1e9 or DS4_MEMORY_GB)
+    if ds4_is_1214(quant):
+        man = read_json(DS4_1214_MANIFEST)
+        q = (man.get("quants") or {}).get(DS4_QUANTS.get(quant)) or {}
+        return float(q.get("memory_gb") or 121)
     man = read_json(DS4_GGUF_MANIFEST)
     q = ((man.get("maya") if quant in DS4_MAYA else man.get("abliterated") if quant in DS4_ABL else man) or {}).get(
         "quants", {}).get(DS4_QUANTS.get(quant)) or {}
@@ -9067,7 +10333,8 @@ def ds4_trim_files(m: dict, names: list) -> dict:
 def ds4_own_table(quant: str) -> str | None:
     """The shard of a unsloth GGUF that holds only the n-gram tables (download_gguf.json's "table"): left out, Maya's
     Q6_K tables are read instead (every DeepSeek quant takes them from Maya's repo)."""
-    q = ((read_json(DS4_GGUF_MANIFEST).get("quants") or {}).get(DS4_QUANTS.get(quant, "")) or {})
+    q = ds4_1214_ud_entry(quant) if ds4_1214_ud(quant) else \
+        ((read_json(DS4_GGUF_MANIFEST).get("quants") or {}).get(DS4_QUANTS.get(quant, "")) or {})
     return Path(q["table"]).name if q.get("table") else None
 
 
@@ -9331,6 +10598,10 @@ def ds4_dir(a, models: Path, prev: dict, quant: str = "exl3") -> Path:
             return d
     if quant in DS4_EXL3:
         return models / DS4_EXL3[quant]["dir"]
+    if ds4_1214_ud(quant):
+        return models / f"{DS4_1214}-GGUF" / DS4_QUANTS[quant]
+    if ds4_is_1214(quant):
+        return models / f"{DS4_1214}-Maya-GGUF" / DS4_QUANTS[quant]
     return models / (f"{DS4}-abliterated-GGUF" if quant in DS4_ABL else f"{DS4}-GGUF") / DS4_QUANTS[quant]
 
 
@@ -9369,13 +10640,14 @@ def ds4_link_engram(d: Path, m: dict, models: Path, prev: dict):
 def ds4_model_step(a, d: Path, m: dict, announce: bool = True):
     """The model's files in d (downloaded when they are not there): their list, or None when nothing was
     downloaded.  announce=False: the step heading was printed already."""
+    name = DS4_1214 if DS4_1214 in str(m.get("about", "")) else DS4   # (1214's entries name it in "about")
     if announce:
-        step(5, f"the model ({DS4})")
+        step(5, f"the model ({name})")
     files = [d / n for n in m["files"]]
-    if any(file_incomplete(m, f) for f in files) and not offer_download(a, DS4, d, files, m):
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, name, d, files, m):
         return None
     if m.get("format") == "ds4-gguf":
-        ok(f"{DS4} ({m['folder']}): {len(files)} files, {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}" +
+        ok(f"{name} ({m['folder']}): {len(files)} files, {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}" +
            (" - an earlier layout of its files, used as it is" if m.get("layout") == "earlier" else ""))
         if m.get("engram"):
             eg = sorted(m["engram"].glob("*.gguf"))
@@ -9397,6 +10669,25 @@ def ds4_model_step(a, d: Path, m: dict, announce: bool = True):
     return files
 
 
+def ds4_pack_dir(a, d: Path) -> Path:
+    """Where the pack goes: <model>/maya-ds4 - but on Intel under WSL2 with the model on a Windows drive (/mnt/c ...),
+    a folder of the Linux models folder: that pack names the files by their Linux paths, the Windows setup's own pack
+    beside the files names them by Windows ones, and both stay usable.  The files are read where they are, through
+    WSL's file sharing (DeepSeek's ~280 GB are not copied: slower than from the Linux disk - said once)."""
+    if getattr(a, "backend", None) != "intel" or not S.is_wsl() or not S.wsl_windows_drive(d):
+        return d / "maya-ds4"
+    models = Path(getattr(a, "models_dir", None) or ROOT.parent / "Maya-data" / "models").expanduser()
+    if S.wsl_windows_drive(models):
+        models = Path.home() / "Maya-data" / "models"
+    out = models / "wsl-packs" / f"{d.parent.name}-{d.name}" / "maya-ds4"
+    if not getattr(a, "_ds4_wsl_said", False):
+        warn(f"the model's files are on a Windows drive ({d}): Linux under WSL2 reads them through WSL's file sharing, "
+             "slower than its own disk - the engine reads experts and n-gram rows from them while it answers. Its pack "
+             f"(file index) is kept on the Linux disk: {out}")
+        a._ds4_wsl_said = True
+    return out
+
+
 def ds4_pack_step(a, d: Path, gguf: bool = False, announce: bool = True, engram: Path | None = None,
                   files: list | None = None, drafter: Path | None = None, without: list | None = None,
                   vision_dir: Path | None = None) -> Path:
@@ -9409,7 +10700,7 @@ def ds4_pack_step(a, d: Path, gguf: bool = False, announce: bool = True, engram:
     whose BF16 tower pack.py takes instead - a pack without it is built again."""
     if announce:
         step(6, "the pack (the engine's index of the model files)")
-    pack = d / "maya-ds4"
+    pack = ds4_pack_dir(a, d)
     tools = S.source_hash(DS4_GGUF_PACK_TOOLS if gguf else DS4_PACK_TOOLS)
     need = ("ds4.txt", "tensors.txt", "engram.bin", "tokenizer/vocab.json", "tokenizer/chat_template.jinja")
     shards = list(files) if gguf and files else ds4_shards(d)
@@ -9453,10 +10744,10 @@ def ds4_config_path(pc: dict, quant: str) -> Path:
     quant's own (maya-deepseek-maya-s.json: maya-<its setup id>, as MiniMax's), so the quants are installed side by
     side (two used to share the one name, and the second's setup took the first off the Models page - its files then
     "files no model uses").  A quant that has a config of its own keeps it."""
-    suffix = "-hip" if pc.get("backend") == "hip" else ""
+    suffix = {"hip": "-hip", "intel": "-intel"}.get(pc.get("backend") or "", "")
     legacy = ROOT / f"maya-ds4{suffix}.json"
     own = ROOT / f"maya-{Q.setup_id('deepseek', quant) or 'deepseek-' + quant}{suffix}.json"
-    if own.exists():
+    if ds4_is_1214(quant) or own.exists():
         return own
     # (a config without the setup's record - written by hand - is no other quant's: the setup writes it, as before)
     return own if legacy.exists() and Q.config_key(read_json(legacy)) not in (None, quant) else legacy
@@ -9473,29 +10764,48 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
     cfg_path = ds4_config_path(pc, quant)
-    old = read_json(cfg_path if cfg_path.exists() else ROOT / ("maya-ds4-hip.json" if hip else "maya-ds4.json"))
+    old = read_json(cfg_path) if ds4_is_1214(quant) else read_json(
+        cfg_path if cfg_path.exists() else ROOT / ("maya-ds4-hip.json" if hip else "maya-ds4.json"))
     # --tp is the tensor-parallel group: two equal GPUs per group (a GPU without an equal neighbour runs
     # its layers alone).  On one GPU that group must be the GPU itself: with --tp 2 the prompt path falls
     # back to 16-token windows, and the chunked path (--threads on there) is what makes prompts fast.
     # Measured on an RTX 4000 Ada 20 GB, one GPU: --tp 1 --threads on reads a 2.7K-token prompt at
     # 205 tok/s against 103 with --tp 2, and a 63.8K one at 595 against 571 (decode 10.8 against 8.5).
     gpus = len(pc["gpus"])
-    args = ["--pack", str(pack), "--max-context", str(ctx), "--tp", str(min(2, gpus))]
+    gguf = quant not in DS4_EXL3
+    # (a GGUF's experts split only in whole blocks of their type - Maya's quants' 256-value ones leave n_ff 2304 = 9
+    #  blocks, no even share of 2 or more - so --tp 2 forms no group on them: the layer split those packs always ran,
+    #  written as itself, --tp 1.  MAYA_DS4_TP_GGUF_UNEVEN=1 in the config's env splits whole blocks as even as they
+    #  go - 5 + 4 of the 9 - and takes --tp 2; where the config before had that and more than one GPU, its width stays)
+    old_env = old.get("env") or {}
+    gguf_tp = not gguf or "1" in (old_env.get("MAYA_DS4_TP_GGUF_UNEVEN"), old_env.get("DS4_TP_GGUF_UNEVEN"))
+    old_tp = flag_value(old.get("args") or [], "--tp")
+    if gguf:
+        tp = old_tp if gguf_tp and old_tp and gpus > 1 else "1"
+    else:
+        tp = str(min(2, gpus))
+    args = ["--pack", str(pack), "--max-context", str(ctx), "--tp", tp]
     if gpus <= 1 and "--threads" not in args[:-1]:
         args += ["--threads", "on"]
     # (--tp follows the GPUs chosen now: the config before's is kept only for the same GPUs - #436, two GPUs -> one
-    #  kept --tp 2 and the engine failed later)
+    #  kept --tp 2 and the engine failed later - and, on a GGUF, only where the config before made a wider group work,
+    #  MAYA_DS4_TP_GGUF_UNEVEN in its env: a --tp the pack's shapes do not split in warns loudly now, then falls
+    #  back - writing the width that actually runs keeps that warning out of the log for a config this setup wrote)
     same_gpus = tp_keepable(old, pc)
-    kept = keep_args(old.get("args") or [], args, (("--tp",) if same_gpus else ()) +
+    kept = keep_args(old.get("args") or [], args, (("--tp",) if same_gpus and gguf_tp else ()) +
                      ("--prefill-chunk", "--reserve-mib", "--vram-experts", "--cpu-threads", "--threads", "--dspark",
                       "--dspark-conf", "--expert-profile", "--mmap-experts", "--parallel", "--ssd-cache",
                       "--ssd-policy"))
     if getattr(a, "parallel", None):   # given now: written, and a later setup keeps it
         set_arg(args, "--parallel", a.parallel)
         ok(f"answers at once: {a.parallel} (--parallel; each its own context's caches in VRAM)")
-    if not same_gpus and flag_value(old.get("args") or [], "--tp") not in (None, flag_value(args, "--tp")):
-        ok(f"--tp {flag_value(args, '--tp')} for the GPU{'s' if gpus != 1 else ''} chosen now (the config before had "
-           f"--tp {flag_value(old['args'], '--tp')} for GPUs {old.get('gpu')})")
+    if not same_gpus and gguf_tp and old_tp not in (None, tp):
+        ok(f"--tp {tp} for the GPU{'s' if gpus != 1 else ''} chosen now (the config before had "
+           f"--tp {old_tp} for GPUs {old.get('gpu')})")
+    if gguf and gpus > 1 and not gguf_tp:
+        say("  (a GGUF's experts split only in whole blocks of their type, so no --tp above 1 splits them evenly: the "
+            "layer split, --tp 1 - the layout these packs ran all along; MAYA_DS4_TP_GGUF_UNEVEN=1 in the config's env "
+            "takes --tp 2, whole blocks as even as they go)")
     if getattr(a, "mmap_experts", None):   # given now: written, and a later setup keeps it (issue #422)
         set_arg(args, "--mmap-experts", a.mmap_experts)
         ok(f"the CPU lane's experts: --mmap-experts {a.mmap_experts}")
@@ -9507,6 +10817,10 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         args += ["--vision", "off"]
     if "--dspark" not in args[:-1] and CDS.has_drafter({"args": args}):
         args += ["--dspark", "none"]                   # (until the speed calibration finds that drafting pays here)
+    if pc.get("backend") == "intel" and "--suffix-draft" not in args[:-1]:
+        # (Intel: a verify window's sums are not yet the token path's bit for bit there, so the prompt lookup's
+        #  windows - like DSpark's - can change a greedy answer; off until they are.  --suffix-draft 3 turns it on)
+        args += ["--suffix-draft", "0"]
     rmark = None
     if getattr(a, "vram_reserve_mib", None) is not None:   # given now: written, and a later setup keeps it
         set_arg(args, "--reserve-mib", a.vram_reserve_mib)
@@ -9521,10 +10835,11 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         ok(f"VRAM kept free on each GPU: {mib} MiB (the desktop and other programs on an AMD GPU allocate beside the "
            "engine; --vram-reserve-mib changes it)")
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
-           **({"backend": "hip"} if hip else {}),
-           "model_name": DS4_ABL_MODEL_NAME if quant in DS4_ABL else DS4_MODEL_NAME,
+           **({"backend": pc["backend"]} if pc.get("backend") in ("hip", "intel") else {}),
+           "model_name": DS4_1214_MODEL_NAME if ds4_is_1214(quant) else (DS4_ABL_MODEL_NAME if quant in DS4_ABL else DS4_MODEL_NAME),
            "gpu": [g["index"] for g in pc["gpus"]],
-           "sampling": dict(DS4_SAMPLING), "reasoning_effort": DS4_EFFORT,   # (the model's own, every setup)
+           # (the model's own, every setup; 1214's Maya-XS: Balanced - maya_quants.QUANT_SAMPLING)
+           "sampling": dict(Q.QUANT_SAMPLING.get(("deepseek", quant), DS4_SAMPLING)), "reasoning_effort": DS4_EFFORT,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port}
     kept += keep_server_settings(cfg, old, a, ("fast_prefill", "mixed_gpus", "mixed_exe", "mixed_gpu", "mixed_mode"))
     set_fast_prefill(cfg, getattr(a, "fast_prefill", None))
@@ -9545,6 +10860,11 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     if rmark is not None:
         rmark[0](env, *rmark[1:])
+    intel = pc.get("backend") == "intel"
+    if intel:   # (the Arc card through Level Zero, the driver's compiled kernels kept between starts)
+        for k, v in INTEL_RUNTIME_ENV.items():
+            env.setdefault(k, v)
+        env.setdefault("MAYA_DS4_WATCHDOG_S", str(INTEL_DS4_WATCHDOG_S))
     if env:
         cfg["env"] = env
     if a.host:
@@ -9554,7 +10874,8 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     if kept:
         ok("kept from the config before: " + ", ".join(kept))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {"family": "deepseek", "models_dir": str(models), "quant": DS4, "ds4_quant": quant,
+    cfg["installer"] = {"family": "deepseek", "models_dir": str(models), **({"experimental": True} if intel else {}),
+                        "quant": DS4_1214 if ds4_is_1214(quant) else DS4, "ds4_quant": quant,
                         "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
     cal = saved_calibration(cfg, any_context=True)     # --tp and the CPU threads tuned on this PC for this quant before
     if cal is not None and isinstance(cal.get("args"), dict):
@@ -9577,6 +10898,25 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     return cfg_path
 
 
+def ds4_drafting_step(a, cfg_path: Path, pc: dict, offered: bool) -> None:
+    """A DeepSeek setup's last step: the DSpark drafter measured on this PC (the speed calibration: the faster kept)
+    or the user's own choice (--drafting on / off).  offered: the drafter is part of this setup (a GGUF's when it was
+    downloaded).  On Intel as on every other GPU: measured, not ruled off."""
+    intel = pc.get("backend") == "intel"
+    if offered and CDS.has_drafter(read_json(cfg_path)):
+        # (Intel as everywhere: measured on this PC, the faster kept; the config drafts with none until then, so a
+        #  calibration that cannot run leaves drafting off.  On Intel a verify window's sums are not yet the token
+        #  path's bit for bit - drafting can change a greedy answer: docs/INTEL_ARC.md says so)
+        how = drafting_choice(a, "The DSpark drafter", "20-45" if intel else "10-30")   # (Intel: + the first compile)
+        if how != "measure":
+            keep_drafting(cfg_path, how == "on")
+        else:
+            if S.UI is not None:
+                S.UI.step(9, "speed calibration: the DSpark drafter or none")
+            if not speed_calibration(cfg_path, measure_asked(a)) and intel:
+                say("       (so Maya decodes without drafting for now; --drafting on turns the DSpark drafter on)")
+
+
 def set_up_ds4(a, prev: dict) -> Path | None:
     """DeepSeek-V4.1-Flash-1017's steps 1-8: the PC (Linux, RTX 30 / A100 or newer, the memory), the context, its
     engine (build/maya-ds4), the files, the pack, the config.  No tuning: the engine balances its own split."""
@@ -9589,7 +10929,16 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     gguf = quant not in DS4_EXL3
     a.gpus_before = prev.get("gpu")                    # (the GPU question's default: this config's GPUs)
+    if getattr(a, "backend", None) == "intel":
+        intel_ds4_runtime_ok()
+    if getattr(a, "backend", None) == "intel" and quant not in INTEL_DS4_QUANTS:
+        fail(f"{Q.shown('deepseek', quant)} on Intel: only {', '.join(Q.shown('deepseek', k) for k in INTEL_DS4_QUANTS)} "
+             "are run there for now", f"{ME} --backend intel --setup --model {Q.setup_id('deepseek', INTEL_DS4_QUANTS[0])}")
     pc = check_pc(a, "deepseek", gguf, quant)          # 1
+    if pc.get("backend") == "intel":
+        warn(f"{Q.shown('deepseek', quant)} on Intel is run by Maya's team on an Arc B580 12 GB (Windows, WSL2), not "
+             "yet on other Arc cards: experimental - what does not fit in the card's VRAM and this PC's RAM is read from "
+             "the drive (an NVMe SSD), so it starts with less memory and answers slower - tell us how it goes in an issue")
     step(2, "your choices")                            # 2
     ok(f"files: {Q.shown('deepseek', quant)}" + (" (Maya's quant)" if quant in DS4_MAYA else
                                                  " (a gated repo: your Hugging Face token)" if quant in DS4_ABL else
@@ -9605,6 +10954,27 @@ def set_up_ds4(a, prev: dict) -> Path | None:
               Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = ds4_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
+    check_build_disk_space(DS4_EXE, bool(getattr(a, "rebuild", False)))
+    if not (getattr(a, "yes", False) and not getattr(a, "download_model", False)):
+        m_pre = ds4_gguf_model(quant) if gguf else ds4_model(quant)
+        if not (gguf and ds4_earlier(m_pre, d)):
+            if gguf:
+                ot = ds4_own_table(quant) if quant not in DS4_ABL + DS4_MAYA else None
+                if ot and ot in m_pre["files"] and (ds4_1214_ud(quant) or not (   # (1214: Maya's tables, always)
+                        (d / ot).is_file() and (d / ot).stat().st_size == m_pre["files"][ot])):
+                    m_pre = ds4_trim_files(m_pre, [ot])
+                else:
+                    ot = None
+                if ot and ds4_1214_ud(quant):          # (Maya's 1214 tables, unless whole beside it already)
+                    if not ds4_1214_tables_there(d, models):
+                        m_pre = dict(m_pre, also_gb=ds4_1214_tables_gb(),
+                                     also_what="Maya's Q6_K n-gram tables, downloaded after it")
+                elif (ot or quant == "maya-xs" or (quant in DS4_ABL and m_pre.get("table"))) and \
+                        not ds4_abl_engram_there(d, models):
+                    m_pre = dict(m_pre, also_gb=ds4_abl_engram_gb(),
+                                 also_what="Maya's Q6_K n-gram tables, downloaded after it")
+            if not preflight_download(a, Q.shown("deepseek", quant), d, [d / n for n in m_pre["files"]], m_pre):
+                return None
     llama = tools_step(a, PY_PACKAGES + ["tokenizers"])   # 3 (the pack's Engram token map normalizes with it)
     meta = build_step(a, pc, llama, "maya-ds4")      # 4
     mixed_builds(a, pc, llama, "maya-ds4")           # (an NVIDIA card beside an AMD GPU: its engine too)
@@ -9618,7 +10988,7 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     if upgrade:
         ds4_upgrade_note(m, d)
     shared = None
-    look = gguf and old is None and quant not in DS4_ABL and quant != "maya-xs"
+    look = gguf and old is None and quant not in DS4_ABL and quant != "maya-xs" and not ds4_is_1214(quant)
     if look:                                           # (its checks of the other model's tables print under the heading)
         step(5, f"the model ({DS4})")
         shared = ds4_shared_tables(quant, d, models, m)
@@ -9628,13 +10998,17 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     # every DeepSeek quant takes its n-gram tables from Maya's repo (Q6_K): unsloth's own table shard is left out unless
     # it is there whole already (nothing is downloaded twice), Maya-XS's tables are not among its model shards
     own_table = ds4_own_table(quant) if gguf and old is None and not shared and quant not in DS4_ABL + DS4_MAYA else None
-    if own_table and own_table in m["files"] and not (
-            (d / own_table).is_file() and (d / own_table).stat().st_size == m["files"][own_table]):
+    # (unsloth's 1214 GGUFs: Maya's tables even where their own table file is here whole - the owner, 15 Dec 2026)
+    if own_table and own_table in m["files"] and (ds4_1214_ud(quant) or not (
+            (d / own_table).is_file() and (d / own_table).stat().st_size == m["files"][own_table])):
         m = ds4_trim_files(m, [own_table])
     else:
         own_table = None
     tabled = gguf and old is None and bool(own_table or quant == "maya-xs" or (quant in DS4_ABL and m.get("table")))
-    if tabled and not ds4_abl_engram_there(d, models):  # (the tables follow: room for them too)
+    if tabled and ds4_1214_ud(quant):
+        if not ds4_1214_tables_there(d, models):
+            m = dict(m, also_gb=ds4_1214_tables_gb(), also_what="Maya's Q6_K n-gram tables, downloaded after it")
+    elif tabled and not ds4_abl_engram_there(d, models):  # (the tables follow: room for them too)
         m = dict(m, also_gb=ds4_abl_engram_gb(), also_what="Maya's Q6_K n-gram tables, downloaded after it")
     files = ds4_model_step(a, d, old or m, announce=not look)             # 5
     if files is None:
@@ -9647,7 +11021,7 @@ def set_up_ds4(a, prev: dict) -> Path | None:
         if without and (d / without[0]).exists():
             warn(f"{d / without[0]}: the n-gram table the model's publisher ships, not used - Maya's Q6_K tables are "
                  f"read instead; you can delete it ({(d / without[0]).stat().st_size / 1e9:.1f} GB)")
-        engram = ds4_abl_engram_step(a, d, models)
+        engram = ds4_1214_tables_step(a, d, models) if ds4_1214_ud(quant) else ds4_abl_engram_step(a, d, models)
         if engram is None:
             return None
     if shared:
@@ -9660,7 +11034,7 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     pack = ds4_pack_step(a, d, gguf, engram=engram, files=files, drafter=dj, without=without,
                          vision_dir=vdir if gguf or vdir is not None and (vdir / "vision.bin").is_file() else None)   # 6
     if gguf:                                           # 7 (DeepSeek's checkpoint's tower, added to the pack)
-        vision = ds4_vision_step(a, pc, d, mmproj=quant in DS4_UD, v=vdir)   # (UD quants: unsloth's mmproj, the same tower)
+        vision = ds4_vision_step(a, pc, d, mmproj=quant in DS4_UD, v=vdir, quant=quant)   # (UD quants: unsloth's mmproj, the same tower)
         if vision and not ds4_pack_has_vision(pack):
             pack = ds4_pack_step(a, d, gguf, announce=False, engram=engram, files=files, drafter=dj, without=without,
                                  vision_dir=vdir)
@@ -9685,15 +11059,8 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     if gguf:                                           # (an earlier layout's copy of the shared tables: one copy, #777)
         ds4_table_dupes(pack, d)
     cfg_path = write_config_ds4(a, pc, meta, pack, ctx, models, d, quant, vision)   # 8
-    ablate_step(cfg_path, "deepseek", models, a)
-    if (drafter or not gguf) and CDS.has_drafter(read_json(cfg_path)):
-        how = drafting_choice(a, "The DSpark drafter", "10-30")
-        if how != "measure":
-            keep_drafting(cfg_path, how == "on")
-        else:
-            if S.UI is not None:
-                S.UI.step(9, "speed calibration: the DSpark drafter or none")
-            speed_calibration(cfg_path, measure_asked(a))
+    ablate_step(cfg_path, "deepseek-1214" if ds4_is_1214(quant) else "deepseek", models, a)
+    ds4_drafting_step(a, cfg_path, pc, bool(drafter or not gguf))
     return cfg_path
 
 
@@ -10238,6 +11605,20 @@ def set_up_mm3(a, prev: dict) -> Path | None:
               Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = mm3_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
+    if own:
+        check_build_disk_space(MM3_EXE, bool(getattr(a, "rebuild", False)))
+    else:
+        m_pre = mm3_gguf_entry(quant) if gguf else mm3_models()[0]
+        pre_files = [d / n for n in m_pre["files"]]
+        earlier_ok = False
+        if gguf and m_pre.get("earlier_names"):
+            old_f = [d / n for n in m_pre["earlier_names"]]
+            earlier_ok = len(old_f) == len(pre_files) and all(
+                o.is_file() and o.stat().st_size == sz for o, sz in zip(old_f, m_pre["files"].values()))
+        if not earlier_ok and not preflight_download(a, name, d, pre_files, m_pre, exe=MM3_EXE):
+            return None
+        elif earlier_ok:
+            check_build_disk_space(MM3_EXE, bool(getattr(a, "rebuild", False)))
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, "maya-mm3")        # 4
     files = mm3_gguf_model_step(a, d, quant) if gguf else mm3_own_step(d) if own else mm3_model_step(a, d)   # 5
@@ -10894,7 +12275,7 @@ def maya_engine_mib() -> dict:
     def query(what):
         try:
             return subprocess.run(["nvidia-smi", f"--query-{what}", "--format=csv,noheader,nounits"],
-                                  capture_output=True, text=True, timeout=30).stdout
+                                  capture_output=True, text=True, errors="replace", timeout=30).stdout
         except (OSError, subprocess.SubprocessError):
             return ""
     index = {}
@@ -11264,60 +12645,108 @@ def hy4_vision_step(a, d: Path, quant: str, models: Path | None = None) -> Path 
     return have
 
 
-def hy4_mtp_entry() -> dict | None:
-    """The draft block of Maya's sizes - Tencent's MTP block in a file of its own (download.json's "mtp": one file
-    for every size, in Maya's repo) - as a MODELS entry (offer_download's form).  "name": the file's here (a
-    ".gguf_file" of the Hub saved as ".gguf"); "published": the table names the commit the file is at
-    ("mtp_revision") - before that only a copy already on this PC is taken.  None: the table has none."""
-    man = read_json(HY4_MANIFEST)
-    src = man.get("mtp") or {}
+def _hy4_mtp_spec(man: dict, key: str, rev_key: str, vram_scale: float, about: str) -> dict | None:
+    """One MTP block table entry (download.json's "mtp" or "mtp_q3k") as a MODELS entry (offer_download's form)."""
+    src = man.get(key) or {}
     if not src or not man.get("repo"):
         return None
     path, (size, sha) = next(iter(src.items()))
     name, folder = hy4_local_name(path), Path(path).parent.as_posix()
-    e = {"about": f"{HY4}'s MTP draft block (Tencent's, BF16, as in AngelSlim's GGUF); "
-                  f"{man.get('license', 'Tencent Hy License')}",
-         "format": "hy4-gguf", "repo": man["repo"], "revision": man.get("mtp_revision") or "main",
+    rev = man.get(rev_key) or ""
+    e = {"about": f"{about}; {man.get('license', 'Tencent Hy License')}",
+         "format": "hy4-gguf", "repo": man["repo"], "revision": rev or "main",
          "folder": "" if folder == "." else folder, "files": {name: size}, "sha256": {name: sha},
-         "download_gb": size / 1e9, "name": name, "published": bool(man.get("mtp_revision"))}
+         "download_gb": size / 1e9, "name": name, "published": bool(rev), "vram_scale": vram_scale}
     if name != Path(path).name:
         e["hub_names"] = {name: Path(path).name}
     return e
 
 
-def hy4_mtp_gib(chunk: int = 1024) -> float:
-    """The VRAM (GiB) the draft block of Maya's sizes takes on the main GPU, as the engine counts it: its matrices
-    rounded to Q8_0 and a prompt chunk of its rows (five F32 rows a token: src/hy4/hy4_plan.hpp's mtp_rows_bytes).
-    0 where the table has no block."""
-    e = hy4_mtp_entry()
+def hy4_mtp_entries() -> list[dict]:
+    """Every MTP block entry listed in download.json, in preference order (quantized Q3_K first, then BF16)."""
+    man = read_json(HY4_MANIFEST)
+    out = []
+    q3k = _hy4_mtp_spec(man, "mtp_q3k", "mtp_q3k_revision", HY4_MTP_QUANT_VRAM,
+                        f"{HY4}'s MTP draft block (Q3_K routed experts, Q8_0 matrices)")
+    if q3k is not None:
+        out.append(q3k)
+    bf16 = _hy4_mtp_spec(man, "mtp", "mtp_revision", HY4_MTP_VRAM,
+                         f"{HY4}'s MTP draft block (Tencent's, BF16, as in AngelSlim's GGUF)")
+    if bf16 is not None:
+        out.append(bf16)
+    return out
+
+
+def _hy4_mtp_present(e: dict, d: Path | None, models: Path | None) -> bool:
+    """True when a file of e's exact name and size is already on disk in d or another Hy4 folder under models."""
+    name = e["name"]
+    if d is not None and not file_incomplete(e, d / name):
+        return True
+    if models is not None:
+        size = e["files"][name]
+        for cand in hy4_places(models, name):
+            try:
+                if cand.is_file() and cand.stat().st_size == size:
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def hy4_mtp_entry(d: Path | None = None, models: Path | None = None) -> dict | None:
+    """The draft block of Maya's sizes - Tencent's MTP block in a file of its own (download.json's "mtp" / "mtp_q3k":
+    one file for every size, in Maya's repo) - as a MODELS entry (offer_download's form).  Once "mtp_q3k_revision" is
+    set, the quantized Q3_K block is the default; before then a local Q3_K copy already on disk (in d or models) is
+    taken, and otherwise the published BF16 block is returned.  None: the table has none."""
+    man = read_json(HY4_MANIFEST)
+    q3k = _hy4_mtp_spec(man, "mtp_q3k", "mtp_q3k_revision", HY4_MTP_QUANT_VRAM,
+                        f"{HY4}'s MTP draft block (Q3_K routed experts, Q8_0 matrices)")
+    bf16 = _hy4_mtp_spec(man, "mtp", "mtp_revision", HY4_MTP_VRAM,
+                         f"{HY4}'s MTP draft block (Tencent's, BF16, as in AngelSlim's GGUF)")
+    if q3k is not None and (q3k["published"] or _hy4_mtp_present(q3k, d, models)):
+        return q3k
+    return bf16 if bf16 is not None else q3k
+
+
+def hy4_mtp_entry_gib(e: dict | None, chunk: int = 1024) -> float:
+    """The VRAM (GiB) a specific MTP block entry takes on the main GPU (its weights plus a prompt chunk of rows)."""
     if e is None:
         return 0.0
-    return (e["files"][e["name"]] * HY4_MTP_VRAM + int(chunk or 1024) * 3072 * 20) / 2**30
+    scale = float(e.get("vram_scale", HY4_MTP_VRAM))
+    return (e["files"][e["name"]] * scale + int(chunk or 1024) * 3072 * 20) / 2**30
+
+
+def hy4_mtp_gib(chunk: int = 1024) -> float:
+    """The VRAM (GiB) the draft block of Maya's sizes takes on the main GPU, as the engine counts it: its matrices
+    (BF16 rounded to Q8_0 at 0.56x, or an already-quantized block at 1.0x) and a prompt chunk of its rows (five F32
+    rows a token: src/hy4/hy4_plan.hpp's mtp_rows_bytes).  0 where the table has no block."""
+    return hy4_mtp_entry_gib(hy4_mtp_entry(), chunk)
 
 
 def hy4_pack_mtp_file(pack: Path) -> str | None:
     """The name of the MTP block's own file a pack reads (tensors.txt's `file` lines), or None (a set with the block
     inside, or without one)."""
-    e = hy4_mtp_entry()
-    if e is None:
+    names = {e["name"] for e in hy4_mtp_entries()}
+    if not names:
         return None
     try:
         with (pack / "tensors.txt").open(encoding="utf-8") as f:
             for ln in f:
                 if not ln.startswith("file "):
                     break
-                if Path(ln.split(None, 2)[2].strip()).name == e["name"]:
-                    return e["name"]
+                n = Path(ln.split(None, 2)[2].strip()).name
+                if n in names:
+                    return n
     except (OSError, IndexError):
         pass
     return None
 
 
-def hy4_mtp_step(a, d: Path, quant: str, models: Path | None = None) -> Path | None:
+def hy4_mtp_step(a, d: Path, quant: str, models: Path | None = None, entry: dict | None = None) -> Path | None:
     """The draft block's file in d for a Maya size, or None (no drafts: said in step 7).  A file the folder has is
     taken; else it is hard-linked from another Hy4-Flash folder here that has it (one file for every size), else
     downloaded once it is published (asked like the model).  Checked against its sha256 (once, then remembered)."""
-    e = hy4_mtp_entry()
+    e = entry if entry is not None else hy4_mtp_entry(d=d, models=models)
     if e is None or quant == HY4_Q4:
         return None
     f = d / e["name"]
@@ -11325,6 +12754,16 @@ def hy4_mtp_step(a, d: Path, quant: str, models: Path | None = None) -> Path | N
         link_published(f, e["files"][f.name], e["sha256"][f.name], hy4_places(models, f.name))
     if file_incomplete(e, f) and e["published"]:
         offer_download(a, f"{HY4}'s draft block ({e['download_gb']:.1f} GB, one file for every size)", d, [f], e)
+    if file_incomplete(e, f) and entry is None:
+        for alt in hy4_mtp_entries():
+            if alt["name"] == e["name"]:
+                continue
+            af = d / alt["name"]
+            if file_incomplete(alt, af) and models is not None:
+                link_published(af, alt["files"][af.name], alt["sha256"][af.name], hy4_places(models, af.name))
+            if not file_incomplete(alt, af):
+                e, f = alt, af
+                break
     if file_incomplete(e, f):
         return None
     if not sha256_checked(f, e["sha256"][f.name]):
@@ -11388,13 +12827,15 @@ def hy4_dfly2_need_gib(quant: str, fit: dict) -> float:
     return hy4_drafter_need_gib(plan, fit, hy4_dfly2_gib(quant))
 
 
-def hy4_mtp_need_gib(quant: str, fit: dict) -> float:
+def hy4_mtp_need_gib(quant: str, fit: dict, entry: dict | None = None) -> float:
     """hy4_drafter_need_gib for the MTP block (hy4_mtp_gib at the fit's prompt chunk) beside the start hy4_fit worked
     out for a size - the engine counts the block's room as the DFly2 drafter's (with drafting on and off; where it
     would change the cache's rows or KV streaming, the block is not loaded).  With both drafters in
     a pack the engine counts the larger room once (one drafter at a time): the block's."""
     plan = (hy4_layouts(hy4_quant_table(quant)).get(fit.get("layout") or HY4_STANDARD) or {}).get("plan") or {}
-    return hy4_drafter_need_gib(plan, fit, hy4_mtp_gib(int(fit.get("chunk") or plan.get("chunk") or 1024)))
+    chunk = int(fit.get("chunk") or plan.get("chunk") or 1024)
+    gib = hy4_mtp_entry_gib(entry, chunk) if entry is not None else hy4_mtp_gib(chunk)
+    return hy4_drafter_need_gib(plan, fit, gib)
 
 
 def hy4_fast_drafting_fit(quant: str, gpus: list, fit: dict, used: dict | None = None,
@@ -11873,6 +13314,13 @@ def set_up_hy4(a, prev: dict) -> Path | None:
                  "slower: parts of the model are then read from the SSD")
     d = hy4_dir(a, models, prev, quant, fit["layout"])
     ok(f"model folder: {d}")
+    if hy4_published(quant, fit["layout"]):
+        m_pre = hy4_entry(quant, fit["layout"])
+        pre_files = [d / n for n in m_pre["files"]]
+        if not preflight_download(a, Q.shown("hy4", quant, m_pre["download_gb"]), d, pre_files, m_pre, exe=HY4_EXE):
+            return None
+    else:
+        check_build_disk_space(HY4_EXE, bool(getattr(a, "rebuild", False)))
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, "maya-hy4")        # 4
     files = hy4_model_step(a, d, quant, fit["layout"], models)   # 5
@@ -11892,15 +13340,18 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     usable = float(fit.get("usable") or 0)
     # (the engine loads the block only where its room leaves the start as it is but for the experts' places - the
     #  cache's rows, KV streaming - and counts that room with drafting off too: hy4_mtp_need_gib)
+    mtp_e = hy4_mtp_entry(d=d, models=models) if quant != HY4_Q4 else None
+    mtp_e_override = mtp_e if (mtp_e is not None and mtp_e != hy4_mtp_entry()) else None
+    mtp_gib_fn = (lambda chunk=1024: hy4_mtp_entry_gib(mtp_e_override, chunk)) if mtp_e_override is not None else hy4_mtp_gib
     if intel:
         mtp_why = "the MTP block is not run on Intel GPUs yet (the DFly2 drafter is)"
-    elif quant != HY4_Q4 and hy4_mtp_entry() is not None and how != "dfly2":
-        room = hy4_mtp_need_gib(quant, f0)
+    elif quant != HY4_Q4 and mtp_e is not None and how != "dfly2":
+        room = hy4_mtp_need_gib(quant, f0, entry=mtp_e_override)
         if f0["layout"] != HY4_STANDARD:
-            mtp_why = (f"the draft block needs about {hy4_mtp_gib():.1f} GB of VRAM beside the model's own parts, "
+            mtp_why = (f"the draft block needs about {mtp_gib_fn():.1f} GB of VRAM beside the model's own parts, "
                        "more than this card's layout leaves")
         elif f0.get("kv_streaming") or room > usable:
-            mtp_why = (f"the draft block needs about {hy4_mtp_gib():.1f} GB of VRAM beside the model's own parts " +
+            mtp_why = (f"the draft block needs about {mtp_gib_fn():.1f} GB of VRAM beside the model's own parts " +
                        ("(at this context the cache's older rows live in RAM, and beside it fewer would stay in VRAM)"
                         if f0.get("kv_streaming") else
                         f"({room:.1f} GB with it at this context, {usable:.1f} GB free on this PC's cards)") +
@@ -11910,14 +13361,14 @@ def set_up_hy4(a, prev: dict) -> Path | None:
             for c in sorted((c for c in f0.get("contexts") or [] if c < f0["context"]), reverse=True):
                 f = hy4_fit(q, pc["gpus"], c, used=used, layout=f0["layout"], pictures=bool(f0.get("vision", True)),
                             ram_gb=ram)
-                if "error" not in f and not f.get("kv_streaming") and hy4_mtp_need_gib(quant, f) <= f["usable"]:
+                if "error" not in f and not f.get("kv_streaming") and hy4_mtp_need_gib(quant, f, entry=mtp_e_override) <= f["usable"]:
                     mtp_why += f" (at a context of {context_label(c)} it fits: {ME} --setup --context {c})"
                     break
         else:
-            mtp = hy4_mtp_step(a, d, quant, models)
+            mtp = hy4_mtp_step(a, d, quant, models, entry=mtp_e)
             if mtp is None:
                 mtp_why = ("the draft block's file is not in the model's folder" +
-                           ("" if hy4_mtp_entry()["published"] else " (it is not published yet)"))
+                           ("" if mtp_e["published"] else " (it is not published yet)"))
     # (where the block fits too, the drafter beside it: which of the two drafts is measured on this PC - the speed
     #  calibration's short A/B at the first start - and until then the faster for this size where it was measured)
     #  The engine loads the drafter only where its room leaves the start as it is but for the experts' places (the
@@ -12037,7 +13488,7 @@ def set_up_hy4(a, prev: dict) -> Path | None:
                                      f" ({dfly_why})" if dfly_why and dfly is None else ""))
             elif dfly is None:
                 ok("drafting: Tencent's MTP block drafts tokens and the model checks every one - only tokens the "
-                   f"model itself would pick are written; about {hy4_mtp_gib(int(fit.get('chunk') or 1024)):.1f} GB "
+                   f"model itself would pick are written; about {mtp_gib_fn(int(fit.get('chunk') or 1024)):.1f} GB "
                    "of the main GPU's VRAM" if drafting else
                    "drafting: off (--drafting on, or Drafting on the Models page, drafts with the MTP block)")
             else:
@@ -12465,6 +13916,8 @@ def set_up_qwen(a, prev: dict) -> Path | None:
               Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = qwen_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
+    if not preflight_download(a, Q.shown("qwen", quant, m["download_gb"]), d, [d / n for n in m["files"]], m, exe=EXE):
+        return None
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama)                    # 4
     files = qwen_model_step(a, d, quant, models)       # 5
@@ -12553,9 +14006,8 @@ def ik2_quant_pick(a, d: Path, prev: dict, fits: bool = True) -> str:
 
 
 def ik2_whole(m: dict, d: Path) -> bool:
-    """Whether the file set m's GGUF is whole in d (its published size)."""
-    f = d / m["gguf"]
-    return f.is_file() and file_incomplete(m, f) is None
+    """Whether every GGUF shard of file set m is whole in d (its published size)."""
+    return all((d / n).is_file() and file_incomplete(m, d / n) is None for n in m["files"])
 
 
 def ik2_about(small: bool = False) -> str:
@@ -12569,7 +14021,7 @@ def ik2_about(small: bool = False) -> str:
                 f"Inkling 2 Mini runs on, in its IQ2_XXS-mix GGUF ({gb}) where it fits, else its IQ1_S-mix ({gb1}; "
                 f"--model {Q.IK2_SMALL_IDS[3]} / {Q.IK2_SMALL_IDS[4]} name one); about 150 / 130 GB of VRAM and RAM together: "
                 "NVIDIA V100 / RTX 20 and newer with 12 GB or more on one or more GPUs (the experts that do not fit "
-                "in VRAM stay in RAM), AMD RDNA 3 / 3.5 / 4 from 12 GB the same way, or a Ryzen AI Max (Gorgon "
+                "in VRAM stay in RAM), AMD RDNA 2 / 3 / 3.5 / 4 from 12 GB the same way, or a Ryzen AI Max (Gorgon "
                 "Halo) with 192 GB (every expert in its memory); Linux (one NVIDIA GPU on Windows); tool calls, its "
                 "thinking levels, up to a 1M context, its own MTP drafter (3.4 GB, measured once on this PC, the "
                 "same answers)" + (", pictures (its vision tower, 0.7 GB)" if ik2_vision_model(True) else "") +
@@ -12578,7 +14030,7 @@ def ik2_about(small: bool = False) -> str:
     return ("thinkingmachines' Inkling-2-Mini (26B, a looped model: 8 of 128 experts a token) "
             f"on its own engine, in Maya's GGUF, Maya-L ({gb}); NVIDIA V100 / "
             "RTX 20 and newer with 8 GB or more (experts that do not fit in VRAM stay in RAM: about 13 GB of RAM with an 8 GB card), or "
-            "AMD RDNA 3 / 3.5 / 4 with 12 GB or more (the same: experts that do not fit stay in RAM) or a Halo / APU "
+            "AMD RDNA 2 / 3 / 3.5 / 4 with 12 GB or more (the same: experts that do not fit stay in RAM) or a Halo / APU "
             "with 24 GB (every expert in memory); Linux only; tool calls, "
             "its thinking levels, up to a 256K context, pictures (its vision tower, 0.6 GB), drafting on RTX 30 / A100 "
             "and newer with every expert in VRAM, or AMD (its own drafter, 0.6 GB, and the prompt lookup: measured once on this PC, the same answers); "
@@ -12796,6 +14248,10 @@ def ik2_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path) -> dict | Non
     return {"exe": str(VEXE), "mmproj": str(files[0]), "gpu": True}
 
 
+def _ik2_gpu_gb(g: dict) -> float:
+    return float(g.get("ik2_vram_gb") or g.get("memory_gb") or g.get("vram_gb") or 0)
+
+
 def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path,
                      vision: dict | None = None, drafter: Path | None = None) -> Path:
     """maya-inkling-2-mini.json and its start script.  A setup again keeps what the config before says that this one
@@ -12808,7 +14264,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     cfg_path = ROOT / f"{Q.config_stem('ik2', Q.IK2_SMALL_QUANT if small else Q.IK2_QUANT)}.json"
     old = read_json(cfg_path)
     args = ["--model", str(gguf), "--max-context", str(ctx)]
-    ngpu = len(pc.get("gpus") or []) if pc.get("backend") != "hip" else 1
+    ngpu = len(pc.get("gpus") or []) if (pc.get("backend") != "hip" or small) else 1
     two = ngpu == 2
     args += ["--gpus", str(ngpu)] if ngpu >= 2 else []   # (the split: the config's GPUs, the larger first; Small: N)
     how = ik2_drafting(a)
@@ -12836,18 +14292,16 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     env.setdefault("IK2_KV", IK2F.DEFAULT_KV)
     # (a card that does not hold every expert: the offload path's VRAM tier starts from Maya's profile of the
     #  experts Inkling-2-Mini picks most - data/expert-profile-ik2mini.bin; where every expert fits, none)
-    vram = float(pc["gpus"][0].get("vram_gb") or 0) if pc.get("gpus") else 0.0
-    vram1 = float(pc["gpus"][1].get("vram_gb") or 0) if two else 0.0
+    vram = _ik2_gpu_gb(pc["gpus"][0]) if pc.get("gpus") else 0.0
     profile = IK2_SMALL_PROFILE if small else IK2_PROFILE   # (Inkling-2-Small: its own, where Maya has one)
     seed = str(profile)
-    vrams = [float(g.get("vram_gb") or 0) for g in pc["gpus"]] if ngpu >= 2 else [vram]
-    # (Inkling-2-Small on a Ryzen AI Max APU: every expert stays in its memory - the warm would only copy all 18,432
-    #  of them again, from the files, at the start; Inkling-2-Mini's as in v1.1.84)
-    apu_small = small and any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
+    vrams = [_ik2_gpu_gb(g) for g in pc["gpus"]] if ngpu >= 2 else [vram]
+    # (Inkling-2-Small on a single Ryzen AI Max APU: every expert stays in its memory - the warm would only copy all
+    #  18,432 of them again, from the files, at the start; a 2-GPU discrete + APU split warms the discrete GPU's tier)
+    apu_small = small and ngpu == 1 and any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
     intel = pc.get("backend") == "intel"
-    if intel:   # (the Arc card through Level Zero, the kernels the driver compiled kept between starts, its memory read)
-        for k, v in (("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu"), ("SYCL_CACHE_PERSISTENT", "1"),
-                     ("ZES_ENABLE_SYSMAN", "1")):
+    if intel:   # (the kernels the driver compiled kept between starts, its memory read; auto-selects Level Zero GPU)
+        for k, v in (("SYCL_CACHE_PERSISTENT", "1"), ("ZES_ENABLE_SYSMAN", "1")):
             env.setdefault(k, v)
     if not apu_small and (intel or IK2F.plan_gpus(vrams, ctx, env["IK2_KV"], ik2_size(a))["layout"] != "resident") and \
             profile.is_file():
@@ -12905,7 +14359,7 @@ def ik2_engine_vram(pc: dict, probe=None, saved: dict | None = None, busy: dict 
 def set_up_ik2(a, prev: dict) -> Path | None:
     """Inkling-2-Mini's steps 1-8: the PC (refused in one line where it does not
     run: a Mac, AMD on Windows, two GPUs or more asked for, a card older than V100 / RTX 20 or under 8 GB, an AMD
-    GPU older than RDNA 3 or with less memory - an APU counts the RAM it shares, less what is kept free), the context
+    GPU older than RDNA 2 (gfx1030/gfx1031) or with less memory - an APU counts the RAM it shares, less what is kept free), the context
     (the largest that keeps every expert in VRAM on this card), the engine (build/maya-ik2), the files (pinned,
     sha256-checked), the tokenizer with the model's own template, the pictures (its mmproj and maya-vision), the
     config."""
@@ -12918,14 +14372,20 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     amd = pc.get("backend") == "hip"
     intel = pc.get("backend") == "intel"               # (a discrete Arc card: check_intel_pc's)
     apu = False
-    if amd:   # (AMD, Linux: RDNA 3 / 3.5 / 4 - a card from 12 GB, the offload path under 24; an APU's memory is the RAM)
-        g = dict(pc["gpus"][0])
-        if hip_unified_memory(g):
-            ram = mem_gb()[0]
-            g.update(unified_memory=True, memory_gb=apu_memory(vram, ram, not WIN) - apu_margin_gb(ram))
-            vram = g["memory_gb"]
+    if amd:   # (AMD, Linux: RDNA 2 / 3 / 3.5 / 4 - a card from 12 GB, or two for Small, or an APU whose memory is the RAM)
+        ram = mem_gb()[0]
+        amd_cards = []
+        for raw_g in pc["gpus"]:
+            g = dict(raw_g)
+            if hip_unified_memory(g):
+                g.update(unified_memory=True,
+                         memory_gb=apu_memory(float(g.get("vram_gb") or 0), ram, not WIN) - apu_margin_gb(ram))
+            amd_cards.append(g)
+        pc["gpus"] = amd_cards
+        if amd_cards[0].get("unified_memory"):
+            vram = amd_cards[0]["memory_gb"]
             apu = True
-        why = IK2F.unsupported("hip", WIN, len(pc["gpus"]), [g], mem_gb()[0], model=ik2_size(a))
+        why = IK2F.unsupported("hip", WIN, len(amd_cards), amd_cards, ram, model=ik2_size(a))
         if why:
             fail(why)
     else:   # (Windows: the card as CUDA gets it, measured - the figure the engine plans with)
@@ -12952,7 +14412,8 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = ik2_dir(a, models, prev)
-    fits = ik2_small_fits([vram] + ([float(g.get("vram_gb") or 0) for g in pc["gpus"][1:]] if not amd else []),
+    multi_ok = len(pc["gpus"]) >= 2 and (not amd or small)
+    fits = ik2_small_fits([vram] + ([_ik2_gpu_gb(g) for g in pc["gpus"][1:]] if multi_ok else []),
                           mem_gb()[0], apu) if small else True
     a.ik2_quant = ik2_quant_pick(a, d, prev, fits)    # (Maya's Maya-L; an install of unsloth's keeps it)
     size = ik2_size(a)                                 # (Small: its file set's own figures)
@@ -12975,8 +14436,8 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     ok(f"context: {ctx} tokens" + (" (recommended for this card's VRAM)" if ctx == rec else "") +
        (f"; its cache: {kv_gb:.1f} GB ({kv.upper()}), about {fit['kv_ram_gib']:.0f} GB of it in RAM (KV streaming)"
         if fit.get("kv_streamed") else f"; its cache: {kv_gb:.1f} GB of VRAM ({kv.upper()})"))
-    vram1 = float(pc["gpus"][1].get("vram_gb") or 0) if len(pc["gpus"]) >= 2 and not amd else 0.0
-    vrams = [float(g.get("vram_gb") or 0) for g in pc["gpus"]] if vram1 else [vram]   # (Small: two or more)
+    vram1 = _ik2_gpu_gb(pc["gpus"][1]) if multi_ok else 0.0
+    vrams = [vram] + [_ik2_gpu_gb(g) for g in pc["gpus"][1:]] if multi_ok else [vram]   # (Small: two or more)
     if len(vrams) > 2:   # (Inkling-2-Small on three cards or more: the first, then each next with more experts)
         word, line = IK2F.verdict_gpus(vrams, mem_gb()[0], ctx, kv, size)
         (ok if word == "fast" else warn)(f"{len(vrams)} GPUs at {context_label(ctx)}: {line}" +
@@ -13018,11 +14479,14 @@ def set_up_ik2(a, prev: dict) -> Path | None:
                f"{context_label(ctx)} context; no drafting while it is above 1; the engine starts fewer where the "
                "VRAM left beside the model does not hold them all, and says so")
     ok(f"model folder: {d}")
+    ik2_files = [d / m["gguf"]] + [d / n for n in m["files"] if n != m["gguf"]]
+    if not preflight_download(a, Q.shown("ik2", a.ik2_quant, m["download_gb"]), d, ik2_files, m, exe=IK2_EXE):
+        return None
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, "maya-ik2")        # 4
     if not IK2_EXE.exists():
         fail(f"the engine was not built ({IK2_EXE})", "the reason is in the build's messages above (maya-ik2 needs "
-             + ("an RDNA 3 / 3.5 / 4 GPU in the build's list, on Linux)" if amd else
+             + ("an RDNA 2 / 3 / 3.5 / 4 GPU in the build's list, on Linux)" if amd else
                 "oneAPI's DPC++ compiler and a discrete Arc card)" if intel else
                 "a V100 / RTX 20 or newer card in the build's GPU list)"))
     gguf = ik2_model_step(a, d, models)               # 5
@@ -13101,7 +14565,7 @@ def ling_about() -> str:
     return ("inclusionAI's Ling-3.2-air (512 experts a layer, 8 a token) on its own engine"
             + (", in Maya's own GGUF quants: " + ", ".join(sizes) if sizes else "") +
             "; NVIDIA from V100 / RTX 20 on (Linux and Windows), one GPU or several (the layers split across "
-            "them), or one AMD RDNA 3 / 3.5 / 4 GPU under Linux (a Ryzen AI Max APU too); the experts that do not fit "
+            "them), or AMD RDNA 2 / 3 / 3.5 / 4 GPU(s) under Linux (a Ryzen AI Max APU too); the experts that do not fit "
             "in VRAM computed from RAM, the rest read from the SSD; tool calls, "
             "thinking on or off, up to a 256K context, MTP drafting where the file has the model's draft block "
             "(measured once on this PC), pictures (its vision file, 0.9 GB, downloaded with the model; not with "
@@ -13294,6 +14758,10 @@ def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, 
     if LING_PROFILE.is_file():
         args += ["--profile", str(LING_PROFILE)]
     kept = keep_args([str(x) for x in old.get("args") or []], args, LING_KEPT_FLAGS)
+    if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026: given now, it wins over the config before's)
+        put = set_vram_reserve(args, "ling", a.vram_reserve_mib)
+        kept = [k for k in kept if not k.startswith("--reserve-gb ")]
+        ok(f"VRAM kept free on each GPU: {a.vram_reserve_mib} MiB (--vram-reserve-mib: {put})")
     inst = {"family": "ling", "quant": quant_name, **({"ling_quant": key} if key else {}), "drafting": drafting}
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup)
     cfg = {"exe": str(LING_EXE), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),
@@ -13408,13 +14876,20 @@ def set_up_ling(a, prev: dict) -> Path | None:
                                "first start on this PC whether drafting makes answers faster, and keeps the result"
                        }[drafting])
     ok(f"model folder: {d}")
+    if key is not None and ling_published(key):
+        m_pre = ling_entry(key)
+        if not preflight_download(a, Q.shown("ling", key, m_pre["download_gb"]), d,
+                                  [d / n for n in m_pre["files"]], m_pre, exe=LING_EXE):
+            return None
+    else:
+        check_build_disk_space(LING_EXE, bool(getattr(a, "rebuild", False)))
 
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, "maya-ling")       # 4
     if not LING_EXE.exists():
         fail(f"the engine was not built ({LING_EXE})",
              "the reason is in the build's messages above (maya-ling needs a V100 / RTX 20 or newer card, or an AMD "
-                 "RDNA 3 / 3.5 / 4 GPU on Linux)")
+                 "RDNA 2 / 3 / 3.5 / 4 GPU on Linux)")
 
     gguf = ling_model_step(a, d, key)                  # 5
     if gguf is None:
@@ -13476,6 +14951,493 @@ def ling_vision_step(a, d: Path) -> Path | None:
     return f
 
 
+# ------------------------------------------------------------------------------------------------ Qwen4-35B-A3B
+# (the "qwen4moe" family: unsloth's GGUF quants read in place by maya-qwen4moe; what is the model's own - the quants,
+#  their files and options, the config's arguments - is tools/qwen4moe_setup.py's, and tools/qwen4moe_detect.py tells
+#  its GGUFs from Qwen3.8's.  The steps below are maya.py's: the PC, the choices, the build, the download, the config)
+def qwen4_found(where) -> list:
+    """The Qwen4 models (runnable or refused, tools/qwen4moe_detect.py) in a folder or GGUF, and in its subfolders one
+    level down when the folder itself holds no model (a quant's own folder, as unsloth's repo has it, its vision files
+    beside them; a folder with GGUFs of another model is that model's, whatever its subfolders hold)."""
+    if not where:
+        return []
+    p = Path(where).expanduser()
+    if not p.exists():
+        return []
+    found = QD.qwen4_models(p)                         # (its subfolders too when it holds no qwen4exp model itself)
+    if found and p.is_dir() and any(d.kind == QD.OTHER and d.arch != "clip" for d in QD.scan(p)):   # (mmproj: clip)
+        found = [d for d in found if Path(d.path).parent == p]
+    return found
+
+
+def qwen4_own(where):
+    """The Qwen4 MoE GGUF of the user's own in a folder or file (its detection), or None; a dense Qwen4 there alone:
+    refused with the detector's line."""
+    found = qwen4_found(where)
+    runs = [d for d in found if d.kind == QD.QWEN4MOE]
+    if runs:
+        return runs[0]
+    if found:
+        fail(found[0].line(), f"Maya runs {QWEN4_SHOWN}, the Qwen4 MoE model: --model {Q4S.setup_id(Q4S.DEFAULT_QUANT)} "
+                              "downloads it")
+    return None
+
+
+def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx: int, apu: bool = False,
+                       ram_total: float | None = None, model_dir: Path | None = None) -> str:
+    """The quant to set up, its key ("ud-q4_k_xl"): --qwen4moe-quant's (or --model's), else asked - the one set up
+    before, or the one recommended for this PC (Q4S.recommend, the one rule: the FITQ quant, listed first, wherever it
+    fits this PC's memory and disk; else the largest GGUF whose main file fits the GPUs with room for the context),
+    the default; --yes takes it."""
+    given = getattr(a, "qwen4moe_quant", None)
+    if given:
+        key = Q4S.key_of(given)
+        if key is None:
+            fail(f"--qwen4moe-quant {given}: not a known {QWEN4_SHOWN} quant",
+                 "one of: " + ", ".join(Q4S.OFFERED))
+        return key
+    names = Q4S.listed(man)
+    if not Q4S.published(man) or not names:
+        fail(f"the download list of {QWEN4_SHOWN} ({Q4S.MANIFEST}) is not there yet: the setup cannot download its "
+             "files", f"with the GGUF files in a folder: {ME} --setup --model qwen4 --model-dir <folder>")
+    disk = shutil.disk_usage(existing(model_dir)).free / 1e9 if model_dir is not None else None
+    # (the figures are qwen4_host's: set_up_qwen4moe gathers vrams, ram_gb, apu and ram_total with it)
+    rec = Q4S.recommend(man, vrams, ram_gb, ctx, kv=Q4S.kv_of(getattr(a, "qwen4moe_kv", None),
+                                                             Q4S.kv_in_args((prev or {}).get("args"))),
+                        unified=apu, ram_total_gb=ram_total, disk_free_gb=disk, model_dir=model_dir)
+    best = rec["quant"]
+    if rec["fitq"] and not rec["fitq_runs"]:           # (listed first, not pre-selected: said why)
+        say(f"  ({rec['why']}: the quant that fits is pre-selected)")
+    before = Q4S.name_of(Q.config_key(prev)) if prev else None
+    default = before if before in names else best
+    kv = Q4S.kv_of(getattr(a, "qwen4moe_kv", None), Q4S.kv_in_args((prev or {}).get("args")))
+
+    def row(n):                                        # (each quant: how it runs on this PC, at the context asked)
+        v = Q4S.fit_verdict(n, vrams, ram_gb, ctx, kv, unified=apu, ram_total_gb=ram_total)
+        table = "its n-gram table inside the file" if n in Q4S.FITQ_QUANTS else "its engram table"
+        return (Q4S.shown(n.lower()), ("recommended" if n in Q4S.FITQ_QUANTS else "suggested") if n == best else None,
+                f"main file {Q4S.main_gb(man, n):.1f} GB, {table} "
+                f"{Q4S.download_gb(man, n) - Q4S.main_gb(man, n):.1f} GB (in RAM); runs "
+                f"{Q4S.where_text(v['mode'], bool(vrams))} at {context_label(ctx)}; {Q4S.download_gb(man, n):.0f} GB "
+                "to download")
+    rows = [row(n) for n in names]
+    makers = "unsloth, ISTA-DASLab or Maya's FITQ" if any(n in Q4S.FITQ_QUANTS for n in names) else \
+        "unsloth or ISTA-DASLab"
+    first = ("recommended: the FITQ quant wherever this PC's memory and disk hold it; else " if
+             any(n in Q4S.FITQ_QUANTS for n in names) else "suggested: ")
+    pick = choose("Quant?", [f"Which quant of {QWEN4_SHOWN} ({makers}) to set up ({first}the largest GGUF "
+                             f"whose main file fits this PC's GPUs with room for a "
+                             f"{context_label(Q4S.CONTEXT_FLOOR)} context; any of them runs - from the drive, slower, "
+                             "where the memory does not hold it):"],
+                  rows, names.index(default), a.yes)
+    return names[pick].lower()
+
+
+def preflight_qwen4_before_build(a, man: dict, key: str, d: Path, options: dict, backend: str) -> bool:
+    """Step 2.5 for Qwen4-35B-A3B: check build disk space, model disk shortfall, and interactive download confirmation
+    before compiling maya-qwen4moe."""
+    check_build_disk_space(QWEN4_EXE, bool(getattr(a, "rebuild", False)))
+    if getattr(a, "yes", False) and not getattr(a, "download_model", False):
+        return True
+    try:
+        p = Q4S.plan(man, key, d, options["table"], options["mtp"], options["vision"], options["drafting"],
+                     backend, frozenset({Q4S.PLE_FLAG, Q4S.MTP_FLAG, Q4S.MMPROJ_FLAG}))
+    except Q4S.Refused as e:
+        fail(e.why, e.hint)
+    need = Q4S.need_bytes(p)
+    if need:
+        free = shutil.disk_usage(existing(d)).free
+        short = Q4S.disk_shortfall(p, free)
+        if short > 0:
+            fail(f"not enough free space in {existing(d)}: the download needs about {need / 1e9 + 3:.0f} GB, "
+                 f"{free / 1e9:.0f} GB are free ({short:.0f} GB short)",
+                 f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
+                 (r"D:\Maya-models" if WIN else "/path/on/nvme"))
+    kind = "FITQ" if p.get("format") == "fitq" else "GGUF"
+    for folder, files, m in Q4S.groups(p, f"{QWEN4_SHOWN} in {Q4S.maker_of(p['name'])}'s {kind} quant {p['name']} ({Q4S.LICENSE})"):
+        roles = {w.role for w in p["wants"] if w.local in files}
+        if not (roles & {"part", "table"}):
+            continue
+        what = Q4S.shown(key, m["download_gb"]) if "part" in roles else "the engram table"
+        if "part" not in roles:
+            m["about"] = (f"the {p['table_type']} engram table of {QWEN4_SHOWN} (read in place of "
+                          "the quant's own last file)")
+        if not preflight_download(a, what, folder, files, m):
+            return False
+    return True
+
+
+def qwen4_files_step(a, man: dict, key: str, d: Path, options: dict, flags: frozenset, backend: str):
+    """Step 5 for one of unsloth's quants: its files and the options' (Q4S.plan) in d, the repo's layout (a file
+    already straight in d is used there), the disk space checked first, what is missing downloaded (resumable, one
+    offer a folder of the repo), every file's sha256 checked (once: sha256_checked).  The plan, or None when the
+    model's own files were not downloaded; a declined vision or MTP file: left out, said."""
+    step(5, f"the model ({Q4S.shown(key)})")
+    try:
+        p = Q4S.plan(man, key, d, options["table"], options["mtp"], options["vision"], options["drafting"],
+                     backend, flags)
+    except Q4S.Refused as e:
+        fail(e.why, e.hint)
+    for line in p["notes"]:
+        say(f"  ({line})")
+    stale = Q4S.stale_part(p)                          # (a table part an earlier download left half done)
+    if stale is not None:
+        stale.local.unlink()                           # (its bytes are the table the engram file replaces)
+        say(f"  ({stale.local.name}: an interrupted download of the quant's own table file - removed; the engram "
+            f"file replaces it, and the engine would open the part beside part 1)")
+    need = Q4S.need_bytes(p)
+    if need:
+        free = shutil.disk_usage(existing(d)).free
+        short = Q4S.disk_shortfall(p, free)
+        if short > 0:
+            fail(f"not enough free space in {existing(d)}: the download needs about {need / 1e9 + 3:.0f} GB, "
+                 f"{free / 1e9:.0f} GB are free ({short:.0f} GB short)",
+                 f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
+                 (r"D:\Maya-models" if WIN else "/path/on/nvme"))
+    kind = "FITQ" if p.get("format") == "fitq" else "GGUF"
+    for folder, files, m in Q4S.groups(p, f"{QWEN4_SHOWN} in {Q4S.maker_of(p['name'])}'s {kind} quant {p['name']} ({Q4S.LICENSE})"):
+        roles = {w.role for w in p["wants"] if w.local in files}
+        what = Q4S.shown(key, m["download_gb"]) if "part" in roles else "the engram table" if "table" in roles else \
+            "the vision file" if roles == {"mmproj"} else "the MTP file"
+        if "part" not in roles:                        # (the files of an option: said as what they are)
+            m["about"] = {"the engram table": f"the {p['table_type']} engram table of {QWEN4_SHOWN} (read in place of "
+                                              "the quant's own last file)",
+                          "the vision file": f"the vision file of {QWEN4_SHOWN} (it lets the model read pictures)",
+                          }.get(what, f"the MTP file of {QWEN4_SHOWN} (its drafting layer in Q8_0)")
+        if offer_download(a, what, folder, files, m):
+            continue
+        if roles & {"part", "table"}:
+            return None
+        for role in roles:                             # (pictures or the MTP file declined: the model goes on without)
+            warn(f"{what} was not downloaded: " + ("the model reads text only" if role == "mmproj" else
+                                                   "the MTP block of the main file drafts") + f" ({ME} --setup asks again)")
+            p[role] = None
+            p["wants"] = [w for w in p["wants"] if w.role != role]
+    for w in p["wants"]:
+        if not w.local.is_file():
+            fail(f"{w.local.name} is not in {w.local.parent}", f"run {ME} --setup --download-model")
+        if not sha256_checked(w.local, w.pin.sha256):
+            fail(f"{w.local.name}: the sha256 does not match the published one - still being downloaded, or damaged",
+                 f"let the download finish, or delete the file and run {ME} --setup --download-model")
+    det = QD.detect(p["first"])
+    if det.kind != QD.QWEN4MOE:
+        fail(det.line(), f"delete {p['first'].name} and run {ME} --setup --download-model")
+    gb = sum(w.pin.size for w in p["wants"]) / 1e9
+    ok(f"{Q4S.shown(key)}: {len(p['wants'])} file(s), {gb:.1f} GB in {d}")
+    if rotational(d):
+        warn(f"{d} is on a spinning hard disk: the experts that do not fit in memory are read from it at every token - "
+             "an NVMe SSD is far faster (--models-dir)")
+    return p
+
+
+def qwen4_tokenizer_step(a, d: Path, first: Path) -> Path:
+    """Step 6: <model folder>/maya-qwen4moe/tokenizer from the GGUF (serve/qwen4_tokenizer.py, Q4S.tokenizer) with
+    the model's chat template - a chat_template.jinja the user put beside the model wins; written again only when the
+    GGUF, the template or the tokenizer's code changed (--repack: always)."""
+    step(6, "the tokenizer and the chat template")
+    out = d / Q4S.DIR
+    own = next((f for f in (first.parent / "chat_template.jinja", d / "chat_template.jinja") if f.is_file()), None)
+    if not os.access(existing(out), os.W_OK):
+        fail(f"{d} is not writable: the tokenizer is written next to the model", "pass --model-dir with a writable folder")
+    try:
+        tdir, line = Q4S.tokenizer(first, out, own, again=bool(getattr(a, "repack", False)))
+    except (OSError, ValueError, KeyError) as e:
+        fail(f"the tokenizer could not be read from {first.name}: {e}", "the GGUF is damaged or not a Qwen4 model's")
+    ok(line)
+    return tdir
+
+
+def qwen4_check_preview(a, pc: dict) -> None:
+    """--check with Qwen4-35B-A3B: the quant this PC is suggested (plan D7), how the one asked for runs, and where its
+    engine computes now.  A quant is never refused as too big: a fit that the memory does not hold says the drive
+    (owner, 4 Dec 2026)."""
+    # (the host's figures as every recommendation gathers them: qwen4_host - an APU, or a CUDA device whose memory is
+    #  the PC's, a DGX Spark or a Jetson, as one pool)
+    h = qwen4_host(pc, qwen4_models_dir())
+    vrams, ram_fit, apu, ram = h["vrams"], h["ram_gb"], h["unified"], h["ram_total_gb"]
+    man = Q4S.load_manifest()
+    ctx = getattr(a, "context", None) or Q4S.DEFAULT_CONTEXT
+    kv = Q4S.kv_of(getattr(a, "qwen4moe_kv", None))
+    rec = qwen4_recommend(man, pc, qwen4_models_dir(), ctx, kv)
+    best = rec["quant"]
+    if rec["fitq"]:
+        (ok if rec["fitq_runs"] else warn)(rec["why"] + ("" if rec["fitq_runs"] else " - not recommended here"))
+    if best:
+        v = Q4S.fit_verdict(best, vrams, ram_fit, ctx, kv, unified=apu, ram_total_gb=ram)
+        ok(f"{QWEN4_SHOWN}: suggested {Q4S.shown(best.lower(), Q4S.download_gb(man, best))} - its main file "
+           f"{Q4S.main_gb(man, best):.1f} GB" + (f"; {v['mode_name']}, {v['speed']}" if v["mode"] else ""))
+    named = Q4S.name_of(getattr(a, "qwen4moe_quant", None))
+    if named and named != best and named in Q4S.listed(man):   # (the one asked for: how it runs here)
+        v = Q4S.fit_verdict(named, vrams, ram_fit, ctx, kv, unified=apu, ram_total_gb=ram)
+        line = (f"{named} (asked for): its main file {Q4S.main_gb(man, named):.1f} GB; "
+                f"{v['line']} at {context_label(ctx)}")
+        (warn if v["mode"] == "drive" else ok)(line)
+    if Q4S.engine_backend(pc.get("backend"), QWEN4_EXE) == "cpu":
+        warn(f"{QWEN4_EXE.name} will compute on the CPU here: {Q4S.cpu_note(pc.get('backend'), QWEN4_EXE)}")
+
+
+def reset_qwen4moe_calibration(cfg: dict) -> bool:
+    """--calibrate / --speed-calibration for Qwen4-35B-A3B: its calibration file removed, so the engine measures again at
+    its next start what it keeps there (whether drafting pays, where the experts go).  False: nothing was measured."""
+    cf = Q4S.cal_file(cfg)
+    if cf is not None and cf.is_file():
+        cf.unlink()
+        ok(f"{QWEN4_SHOWN}: its calibration file is cleared ({cf}) - the next start measures again")
+        return True
+    ok(f"{QWEN4_SHOWN}: nothing measured on this PC yet - the engine measures at its start and keeps it in "
+       f"{cf or 'its calibration file'}")
+    return False
+
+
+def write_config_qwen4moe(a, pc: dict, meta: dict, first: Path, tok: Path, ctx: int, kv: str, drafting: str,
+                          models_root: Path, d: Path, prev: dict, key: str | None, options: dict,
+                          files: dict) -> Path:
+    """Step 8: the Qwen4-35B-A3B config and its start script, maya-qwen4-<key>.json (one config a quant;
+    maya-qwen4.json for a GGUF of the user's own).  The arguments are Q4S.engine_args' (the GGUF read in place with
+    --model); a setup again keeps what the config before says that this one does not ask (the engine flags set by
+    hand: Q4S.KEPT_FLAGS, where the server listens, its key, its variables) with a .bak beside it; the model's own
+    sampling and effort every setup (tools/maya_quants.py).  files: the options' files ({"table", "mtp", "mmproj"},
+    None where off)."""
+    step(8, "the configuration and the start script")
+    cfg_path = ROOT / f"{Q4S.config_stem(key)}.json"
+    before = {str(cfg_path): cfg_path.read_text(encoding="utf-8-sig")} if cfg_path.exists() else {}
+    old = read_json(cfg_path) if cfg_path.exists() else {}
+    gpus = [int(g["index"]) for g in pc.get("gpus") or []]
+    reserve = None
+    if pc.get("backend") == "hip":                     # (AMD: what the engines leave the desktop, an APU's margin)
+        apu = any(hip_unified_memory(g) for g in pc.get("gpus") or [])
+        reserve = apu_margin_gb(mem_gb()[0]) if apu else hip_reserve_mib(pc.get("gpus") or []) / 1024.0
+    cal = Q4S.cal_path(d, key)
+    backend = Q4S.engine_backend(pc.get("backend"), QWEN4_EXE)   # (what the built program carries: its --backends)
+    args = Q4S.engine_args(first, ctx, kv, gpus, drafting, cal, reserve, files.get("table"), files.get("mtp"),
+                           files.get("mmproj"), backend)
+    ok(f"calibration: {Q4S.cal_summary(cal, first, QWEN4_EXE, backend)}")
+    kept = keep_args([str(x) for x in old.get("args") or []], args, Q4S.KEPT_FLAGS)
+    if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026: given now, it wins over the config before's)
+        put = set_vram_reserve(args, "qwen4moe", a.vram_reserve_mib)
+        kept = [k for k in kept if not k.startswith("--reserve-gb ")]
+        ok(f"VRAM kept free on each GPU: {a.vram_reserve_mib} MiB (--vram-reserve-mib: {put})")
+    quant = Q4S.name_of(key) or "own"
+    inst = Q4S.installer(key, quant, drafting, options.get("table"), options.get("mtp"), options.get("vision"),
+                         mtp_explicit=bool(options.get("mtp_explicit")))
+    sampling, effort = Q4S.defaults(inst)              # (the model's own, every setup)
+    cfg = {"exe": str(QWEN4_EXE), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),
+           "tokenizer": str(tok), "chat_template": str(tok / "chat_template.jinja"),
+           "model_name": old.get("model_name") or Q4S.MODEL_NAME, "port": getattr(a, "port", None) or 8080,
+           "sampling": sampling, "reasoning_effort": effort,
+           "lib_dirs": (meta or {}).get("lib_dirs") or old.get("lib_dirs") or [],
+           "log": str(cfg_path.with_suffix(".log"))}
+    kept += keep_server_settings(cfg, old, a)
+    env = dict(old.get("env") or {})
+    if pc.get("backend") == "intel":   # (q4s_ctx prefers Level Zero GPU and falls back cleanly without ONEAPI_DEVICE_SELECTOR)
+        for k, v in (("SYCL_CACHE_PERSISTENT", "1"), ("ZES_ENABLE_SYSMAN", "1")):
+            env.setdefault(k, v)
+    env.update(parse_env(getattr(a, "env", None) or []))
+    if env:
+        cfg["env"] = env
+    for k in ("host", "api_key"):
+        if getattr(a, k, None):
+            cfg[k] = getattr(a, k)
+    if kept:
+        ok("kept from the config before: " + ", ".join(kept))
+    cfg["installer"] = {**inst, "models_dir": str(models_root), "model_dir": str(d), "cal_file": str(cal),
+                        "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    if before:
+        keep_config_backups(before)
+    ok(f"config: {cfg_path}")
+    ok(f"start script: {write_run_script(cfg_path, cfg['port'])}")
+    return cfg_path
+
+
+def set_up_qwen4moe(a, prev: dict) -> Path | None:
+    """Qwen4-35B-A3B's steps 1-8 (docs/QWEN4MOE_PLAN.md 3B): the PC (check_pc: NVIDIA from V100 on, AMD, Intel Arc as
+    an experiment - text only, no drafting there yet; a Mac refused), the quant (--qwen4moe-quant / --model's, the one
+    a folder holds, else asked with the one that fits this PC suggested: plan D7), the context, drafting, the engram
+    table, MTP and pictures (plan D8, D9: the updated Q8_0 MTP file from Maya's repo and mmproj-F16 by default), the engine (build/maya-qwen4moe),
+    the files (pinned by the manifest, the disk checked first, sha256-checked) or a Qwen4 MoE GGUF of the user's own
+    (--model-dir, tools/qwen4moe_detect.py: a dense Qwen4 refused), the tokenizer and the chat template, the config.
+    What is faster on a PC the engine measures at its first start and keeps in its calibration file (--cal-file)."""
+    if config_family(prev) != "qwen4moe":              # (another model's config: nothing of it is Qwen4's)
+        prev = {}
+    inst = prev.get("installer") or {}
+    prev_args = [str(x) for x in (prev.get("args") or [])]
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    prev_kv = Q4S.kv_in_args(prev_args)
+    a.gpus_before = prev.get("gpu")
+
+    pc = check_pc(a, "qwen4moe")                       # 1
+    intel = pc.get("backend") == "intel"
+    # (the host's figures as every recommendation gathers them: qwen4_host - an APU, or a CUDA device whose memory is
+    #  the PC's, a DGX Spark or a Jetson, as one pool; review, 4 Dec 2026)
+    h = qwen4_host(pc)
+    vrams, ram_fit, apu, ram_gb = h["vrams"], h["ram_gb"], h["unified"], h["ram_total_gb"]
+
+    step(2, "your choices")                            # 2
+    man = Q4S.load_manifest()
+    models_root = (Path(a.models_dir).expanduser().resolve() if getattr(a, "models_dir", None) else
+                   Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
+    given = getattr(a, "model_dir", None) or getattr(a, "gguf_dir", None)
+    ctx_hint = getattr(a, "context", None) or prev_ctx or Q4S.DEFAULT_CONTEXT
+    own = None
+    if given:                                          # (a folder of the user's: a quant of the repo, or their own GGUF)
+        d = Path(given).expanduser().resolve()
+        d = d.parent if d.is_file() else d
+        name = None if getattr(a, "qwen4moe_quant", None) else Q4S.find_quant(man, d)
+        if name:
+            a.qwen4moe_quant = name.lower()
+        elif not getattr(a, "qwen4moe_quant", None):
+            own = qwen4_own(Path(given).expanduser().resolve())
+            if own is None:
+                fail(f"no {QWEN4_SHOWN} GGUF found in {d}", "pass --model-dir <the folder with the model's .gguf files>")
+    else:
+        d = models_root / QWEN4
+    key = None if own is not None else qwen4_choose_quant(a, prev, man, vrams, ram_fit, ctx_hint, apu, ram_gb,
+                                                          model_dir=d)
+    if not given and inst.get("model_dir") and (Q.config_key(prev) or None) == key:
+        d = Path(inst["model_dir"])                    # (the same quant set up before: where its files are)
+    if own is not None:
+        first = Path(own.path)
+        if not own.complete:
+            fail(own.line(), f"put every part of the model in {first.parent}, then run {ME} --setup again")
+        main = sum(Path(f).stat().st_size for f in own.files if Path(f).is_file()) / 1e9
+        ok(f"model: {QWEN4_SHOWN} - {first.name} ({main:.1f} GB), your own file")
+        ok(own.line())
+    else:
+        main = Q4S.main_gb(man, Q4S.name_of(key)) or 0.0
+        ok(f"model: {Q4S.shown(key, Q4S.download_gb(man, Q4S.name_of(key)))} - Qwen's {QWEN4_SHOWN} in "
+           f"{Q4S.maker_of(key)}'s {'FITQ' if Q4S.is_fitq(key) else 'GGUF'} quant ({Q4S.LICENSE})")
+    # (int8 / Q8_0 rows by default, owner 4 Dec 2026; F16 stays the option)
+    kv = Q4S.kv_of(getattr(a, "qwen4moe_kv", None), prev_kv)
+    # (the fit planner's hardware: each GPU's free memory and the RAM; an APU's budget is min(GPU free, the RAM
+    #  less max(8 GiB, 8% of the RAM)) with one copy of the experts - owner, 4 Dec 2026)
+    notes = Q4S.context_notes(vrams, ram_fit, key, kv, unified=apu, ram_total_gb=ram_gb)
+    ctx = choose_context(a, prev_ctx, Q4S.CONTEXTS, Q4S.DEFAULT_CONTEXT, notes=notes)
+    if ctx not in notes:                               # (--context names one the menu does not offer: its own note,
+        notes[ctx] = Q4S.context_note(vrams, ram_fit, key, ctx, kv, unified=apu,   #  not a traceback - review, 4 Dec 2026)
+                                      ram_total_gb=ram_gb)
+    ok(f"context: {ctx} tokens - {notes[ctx]}; the cache is {kv.upper() if kv != 'q8' else 'Q8 (int8)'}")
+    verdict = Q4S.fit_verdict(key, vrams, ram_fit, ctx, kv, unified=apu, ram_total_gb=ram_gb)
+    if verdict["mode"] is None:                        # (a GGUF of the user's own: no table row for the planner)
+        total = main + (0.0 if own is not None else (Q4S.download_gb(man, Q4S.name_of(key)) or 0.0) - main)
+        (ok if total <= max(ram_gb - Q4S.RAM_HEADROOM_GB, 0.0) else warn)(
+            f"fit: {total:.1f} GB of files, {ram_gb:.0f} GB of RAM here" +
+            ("" if total <= max(ram_gb - Q4S.RAM_HEADROOM_GB, 0.0) else ": the rest is read from the drive, slower"))
+    else:
+        # (a quant is never refused as too big: the verdict names the mode - resident, hybrid, unified memory or
+        #  drive - and says roughly how fast it is; owner, 4 Dec 2026)
+        whole = main if own is not None else (Q4S.download_gb(man, Q4S.name_of(key)) or main)
+        cards = Q4S.engine_cards(vrams)
+        (warn if verdict["mode"] == "drive" else ok)(
+            f"fit: {verdict['line']} - {whole:.1f} GB of files, {verdict['cache_gb']:.1f} GB of cache at "
+            f"{context_label(ctx)}, {sum(cards):.0f} GB of GPU memory here" +
+            (f" (layer split across {len(cards)} cards)" if len(cards) > 1 else ""))
+    drafting = Q4S.drafting_of(getattr(a, "drafting", None), prev_args)
+    if intel and drafting != "off":                    # (plan D3: drafting on Intel GPUs comes later)
+        drafting = "off"
+    ok("drafting: " + ("off on Intel GPUs for now (plain decoding)" if intel else {
+        "off": "off - every token from a full model step",
+        "mtp": "on (the model's MTP block), not measured",
+        "auto": "auto - the engine measures once at its first start on this PC whether drafting makes answers "
+                "faster, and keeps the result"}[drafting]))
+    same = config_family(prev) == "qwen4moe"
+    table = getattr(a, "qwen4moe_engram", None) or (inst.get("engram") if same else None)
+    # Pre-v1.2.6 configs wrote "mtp": "builtin" because that was the previous default, not an explicit opt-out.
+    # Upgrade them to DEFAULT_MTP ("q8") on re-setup unless they explicitly chose --qwen4moe-mtp builtin.
+    given_mtp = getattr(a, "qwen4moe_mtp", None)
+    prev_mtp = inst.get("mtp") if same else None
+    if prev_mtp == "builtin" and not inst.get("mtp_explicit"):
+        prev_mtp = None
+    mtp = given_mtp or prev_mtp or Q4S.DEFAULT_MTP
+    mtp_explicit = (given_mtp == "builtin") or (mtp == "builtin" and bool(inst.get("mtp_explicit")) and given_mtp is None)
+    vision = "off" if getattr(a, "no_vision", False) else \
+        getattr(a, "qwen4moe_vision", None) or (inst.get("vision") if same else None) or Q4S.DEFAULT_VISION
+    fitq = (own is not None and Q4S.is_fitq_file(own.path)) or (key is not None and Q4S.is_fitq(key))
+    if fitq:                                           # (FITQ: its n-gram table and MTP layer are in model.fitq)
+        if getattr(a, "qwen4moe_engram", None):
+            ok("FITQ: --qwen4moe-engram does not apply - model.fitq carries its own n-gram table")
+        if given_mtp == "q8" and not Q4S.FITQ_MTP_FILE:
+            ok("FITQ: --qwen4moe-mtp q8 does not apply yet - the MTP layer inside model.fitq drafts")
+        # (the Q8_0 drafter file where the whole model fits in VRAM with it, else the layer inside model.fitq -
+        #  owner, 9 Dec 2026; an explicit choice from now or an earlier setup, installer.mtp_explicit, is kept)
+        asked = given_mtp or (inst.get("mtp") if same and inst.get("mtp_explicit") else None)
+        if key is not None:                             # (the file where this PC holds it: fitq_mtp)
+            mtp, why = Q4S.fitq_mtp(Q4S.name_of(key), vrams, ram_fit, ctx, kv, unified=apu, ram_total_gb=ram_gb,
+                                    asked=asked)
+            ok(f"drafter: {why}")
+        else:                                           # (a FITQ model of the user's own: no planner row - as asked)
+            mtp = "q8" if asked == "q8" and Q4S.FITQ_MTP_FILE else Q4S.fitq_default_mtp()
+        table, mtp_explicit = None, asked is not None and mtp == asked
+    options = {"table": table, "mtp": mtp, "mtp_explicit": mtp_explicit, "vision": vision, "drafting": drafting}
+    said = ("the quant's own last file (--qwen4moe-engram own)" if table == "own" else
+            f"the {table} table of the repo's engram/ folder" if table else
+            "its own type from the repo's engram/ folder (its last file where that is the same repo)",
+            "the Q8_0 MTP file" if mtp == "q8" else "the MTP block of the main file",
+            "off" if vision == "off" else f"mmproj-{vision}.gguf")
+    if fitq:
+        said = ("inside model.fitq", "the Q8_0 MTP file" if mtp == "q8" else "the MTP layer inside model.fitq", said[2])
+    ok("engram table: %s; MTP: %s; pictures: %s" % said)
+    ok(f"model folder: {d}")
+    if own is None:
+        if not preflight_qwen4_before_build(a, man, key, d, options, pc.get("backend", "cuda")):
+            return None
+    else:
+        check_build_disk_space(QWEN4_EXE, bool(getattr(a, "rebuild", False)))
+
+    llama = tools_step(a)                              # 3
+    meta = build_step(a, pc, llama, "maya-qwen4moe")   # 4
+    if not QWEN4_EXE.exists():
+        fail(f"the engine was not built ({QWEN4_EXE})", "the reason is in the build's messages above")
+    mixed_builds(a, pc, llama, "maya-qwen4moe")        # (an NVIDIA card beside an AMD GPU: once its two-GPU run is in)
+    flags = qwen4_engine_flags()
+    backend = Q4S.engine_backend(pc.get("backend"), QWEN4_EXE)   # (the built program's own answer: its --backends)
+    if backend == "cpu" and pc.get("backend") not in (None, "cpu"):
+        warn(f"{QWEN4_EXE.name} computes on the CPU here: {Q4S.cpu_note(pc.get('backend'), QWEN4_EXE)} - answers are "
+             "slow (the GPU settings stay in its arguments for a build that carries it)")
+
+    if own is None:                                    # 5
+        p = qwen4_files_step(a, man, key, d, options, flags, pc.get("backend", "cuda"))
+        if p is None:
+            return None
+        first, files = p["first"], {r: (p[r].local if p[r] is not None else None) for r in ("table", "mtp", "mmproj")}
+    else:
+        step(5, f"the model ({QWEN4_SHOWN}, your own GGUF)")
+        ok(f"{first.name}: {len(own.files)} file(s) in {first.parent}")
+        pic = Q4S.mmproj_beside(first) if vision != "off" and not intel and Q4S.serves_pictures(flags) else None
+        files = {"table": None, "mtp": None, "mmproj": pic}
+    home = d if own is None else first.parent
+    tok = qwen4_tokenizer_step(a, home, first)         # 6
+    step(7, "images (the vision file)")                # 7
+    ok(f"pictures: ON - {files['mmproj'].name}" if files.get("mmproj") else
+       "pictures: off - " + ("--no-vision" if vision == "off" else
+                             "not on Intel GPUs yet" if intel else
+                             "this engine reads no pictures yet" if not Q4S.serves_pictures(flags) else
+                             "no vision file beside the model") + ": the model reads text only")
+    cfg_path = write_config_qwen4moe(a, pc, meta, first, tok, ctx, kv, drafting, models_root, home, prev, key,
+                                     options, files)
+    if own is None or qwen4_hidden(first) == QWEN4_HIDDEN:   # (a GGUF of the user's own: of the model's hidden size)
+        ablate_step(cfg_path, "qwen4moe", models_root, a)   # (its refusal direction, loaded and off by default)
+    return cfg_path
+
+
+QWEN4_HIDDEN = 2048   # Qwen4-35B-A3B's hidden size: the size of its refusal direction
+
+
+def qwen4_hidden(first: Path) -> int | None:
+    """A Qwen4 GGUF's hidden size (<arch>.embedding_length) - a FITQ model's from its header's config -, None when it
+    cannot be read."""
+    if Q4S.is_fitq_file(first):
+        try:
+            return QD._fitq_reader().describe(QD._fitq_reader().read_header(str(first)))["hidden"]
+        except Exception:  # noqa: BLE001  (an unreadable header: no direction)
+            return None
+    try:
+        h = QD.GGUFHeader(first)
+        return h.int_value(f"{h.str_value('general.architecture')}.embedding_length")
+    except Exception:  # noqa: BLE001  (an unreadable header: no direction)
+        return None
+
+
 def set_up_and_serve(a, prev: dict) -> tuple | None:
     """On the setup's screen: the setup, then Maya running on the same screen - its server's output there, Ctrl+C
     stops it.  (The config, the server's exit code or None when it was not started), or None when the model was not
@@ -13499,12 +15461,18 @@ def model_option(a) -> str | None:
     know, or for a quant --ds4-quant / --mm3-quant names otherwise; else None."""
     if getattr(a, "mm3_quant", None):
         a.mm3_quant = Q.MM3_QUANT_ALIASES.get(a.mm3_quant, a.mm3_quant)
+    if getattr(a, "qwen4moe_quant", None):             # (any name of one of unsloth's quants: "UD-Q4_K_XL" too)
+        k = Q4S.key_of(a.qwen4moe_quant)
+        if k is None:
+            return (f"--qwen4moe-quant {a.qwen4moe_quant}: not a known {QWEN4_SHOWN} quant - one of "
+                    + ", ".join(Q4S.OFFERED))
+        a.qwen4moe_quant = k
     if not a.model:
         return None
     hit = Q.resolve(a.model, list(glm_downloads()))   # (GLM-5.3's downloads included)
     if hit is None:
         return (f"--model {a.model}: not a model Maya knows - one of " + ", ".join(named_quants()) +
-                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QWEN_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN}, "
+                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QWEN_SHOWN}, qwen4 = {QWEN4_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN}, "
                 f"{Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN}, or a GLM-5.3-Flash download: " + ", ".join(MODELS))
     family, key = hit
     if family == "glm":
@@ -13524,6 +15492,14 @@ def model_option(a) -> str | None:
         if key is not None:
             a.ik2_quant = key
         return None
+    if family == "qwen4moe":                           # (Qwen4-35B-A3B: one of unsloth's quants, or asked)
+        given = getattr(a, "qwen4moe_quant", None)
+        if key is not None and given and given != key:
+            return (f"--model {a.model} is {Q.shown(family, key)}, but --qwen4moe-quant says {given}: give one of them")
+        a.model = QWEN4
+        if key is not None:
+            a.qwen4moe_quant = key
+        return None
     if family == "ling":
         if key is not None and not ling_listed(key):   # (a size in the table without files: not made yet)
             return (f"--model {a.model}: {Q.shown(family, key)} is not available yet - one of "
@@ -13532,6 +15508,12 @@ def model_option(a) -> str | None:
         a.model = LING
         if key is not None:
             a.ling_quant = key
+        return None
+    if family == "deepseek" and key == Q.DS4_1214_MODEL_KEY:   # (DeepSeek-V4.1-Flash-1214 by its name: its own list)
+        given = getattr(a, "ds4_quant", None)
+        if given and not ds4_is_1214(given):
+            return (f"--model {a.model} is {DS4_1214}, but --ds4-quant {given} is a file of {DS4}: give one of them")
+        a.model, a.ds4_1214 = DS4, True
         return None
     a.model, flag = {"deepseek": (DS4, "ds4_quant"), "hy4": (HY4, "hy4_quant")}.get(family, (MM3, "mm3_quant"))
     if key is not None:
@@ -13548,9 +15530,9 @@ def main() -> int:
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["cuda", "hip", "metal", "intel"],
-                    help="GPU backend (HIP: gfx1100/gfx1201/gfx1151 on Linux and Windows; Metal: experimental, "
+                    help="GPU backend (HIP: gfx1100/gfx1201/gfx1151 and experimental gfx1030/gfx1031/gfx1200 on Linux and Windows; Metal: experimental, "
                          "Apple Silicon Macs, text only; the default on a Mac; Intel: experimental, a discrete Arc "
-                         "card, Inkling-2-Mini, and GLM-5.3-Flash Maya-XS as an experiment)")
+                         "card, Inkling-2-Mini, Qwen4-35B-A3B (text only), and GLM-5.3-Flash Maya-XS as an experiment)")
     ap.add_argument("--setup", action="store_true", help="set up again instead of starting the installed model")
     ap.add_argument("--ablation", choices=["on", "off"],
                     help="GLM, DeepSeek, MiniMax and Inkling-2-Mini: the model's refusal direction loaded (on - each request still "
@@ -13618,6 +15600,28 @@ def main() -> int:
                     help=f"Qwen3.8-Flash-Next's files: q5_k_m = {Q.shown('qwen', 'q5_k_m')} (peasantsmith's GGUF), "
                          f"{QWEN_UD} = Qwen3.8-Flash-Next in unsloth's UD-IQ2_XS GGUF (~81 GB with its vision tower; the same as --model "
                          "qwen-ud-iq2_xs)")
+    ap.add_argument("--qwen4moe-quant", metavar="QUANT",
+                    help=f"{QWEN4_SHOWN}'s files: one of unsloth's {len(Q4S.OFFERED)} GGUF quants, by its name "
+                         f"({Q4S.OFFERED[0]} ... {Q4S.DEFAULT_QUANT} ... {Q4S.OFFERED[-1]}; the same as --model "
+                         f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}); not given: the largest whose main file fits this PC's "
+                         "GPUs with room for the context is suggested")
+    ap.add_argument("--qwen4moe-kv", metavar="FORMAT",
+                    help=f"{QWEN4_SHOWN}'s attention cache: q8 / int8 = Q8_0 rows (the default, about half the "
+                         "memory of F16), f16 = F16 rows (the sharper cache)")
+    ap.add_argument("--qwen4moe-engram", choices=list(Q4S.TABLES) + ["own"], metavar="TABLE",
+                    help=f"{QWEN4_SHOWN}: the engram table the engine reads - by default the quant's own type, taken "
+                         f"from the repo's engram/ folder (Maya's copy of it, read with --ple: the quant's own table "
+                         f"file is then not downloaded); {', '.join(Q4S.TABLES)} = that type instead; own = the "
+                         f"quant's own, in its last file")
+    ap.add_argument("--qwen4moe-mtp", choices=list(Q4S.MTP_CHOICES),
+                    help=f"{QWEN4_SHOWN}'s drafting: q8 = the updated Q8_0 MTP file from Maya's repo (2.0 GB; "
+                         "default for GGUF quants, and for FITQ when the whole model fits in VRAM with it), "
+                         "builtin = the MTP block inside the main file (default for FITQ otherwise)")
+    ap.add_argument("--qwen4moe-vision", choices=list(Q4S.VISION_CHOICES),
+                    help=f"{QWEN4_SHOWN}'s pictures: {Q4S.DEFAULT_VISION} = mmproj-{Q4S.DEFAULT_VISION}.gguf (the "
+                         "default, 0.9 GB), BF16, F32 (1.8 GB); off = text only (as --no-vision). The engine built "
+                         "today takes --mmproj for the vision tower alone, so its server reads text only and nothing "
+                         "is downloaded yet")
     ap.add_argument("--draft", choices=list(DRAFTS),
                     help="how the model drafts: mtp = its MTP block (the default), dflash2 = a DFlash2 drafter "
                          f"(downloads {DFLASH['bytes'] / 1e9:.1f} GB; NVIDIA RTX 30 / A100 and newer, Apple Silicon, "
@@ -13717,7 +15721,9 @@ def main() -> int:
                          "calibration keeps it only if it is faster on this PC (the default with --yes; asked "
                          "otherwise), on = draft with it, off = without it - both skip the measuring.  Hy4-Flash's "
                          "sizes: on = the MTP block where it fits in the VRAM, else the size's DFly2 drafter; mtp / "
-                         "dfly2 = that one alone (another model: the same as on)")
+                         "dfly2 = that one alone (another model: the same as on).  Qwen4-35B-A3B: measure = its engine "
+                         "measures at its first start whether drafting pays (the default), on / mtp = its MTP block, off "
+                         "= none")
     ap.add_argument("--fast-drafting", choices=["on", "off"],
                     help="Hy4-Flash's sizes on a small card (a setup setting, kept in the config): where the DFly2 "
                          "drafter has no room beside the cache's F16 rows at the context chosen, on keeps that context "
@@ -13752,7 +15758,7 @@ def main() -> int:
         sys.stdout.flush()
         os.execve("/bin/sh", ["/bin/sh", str(HERE / "maya.sh"), *sys.argv[1:]], dict(os.environ, MAYA_SH="1"))
     version = maya_version()
-    say(f"Project Maya v{version} - GLM-5.3-Flash, {DS4}, {MM3} or {HY4} on your own GPU(s).")
+    say(f"Project Maya v{version} - {QWEN4_SHOWN}, GLM-5.3-Flash, {DS4_1214} and -1017, {MM3}, {HY4}, Inkling 2 or {LING} on your own GPU(s).")
     if a.report:
         return report(version, a.backend, a.config)
     if a.import_model:
@@ -13772,10 +15778,10 @@ def main() -> int:
     have = configs() if a.config is None else [a.config.resolve()]   # (--config: that one, no question)
     if a.backend:
         have = [p for p in have if read_json(p).get("backend", "cuda") == a.backend]
-    elif have:
+    elif have and read_json(have[0]).get("backend") != "cpu":
         a.backend = read_json(have[0]).get("backend") if read_json(have[0]).get("backend") in ("hip", "metal", "intel") else "cuda"
     else:
-        # nothing set up yet (START-MAYA.bat / ./maya.sh without --backend): Metal on a Mac with Apple Silicon, HIP on
+        # nothing set up yet (or only a CPU-only Qwen4 config): Metal on a Mac with Apple Silicon, HIP on
         # a PC with a supported AMD GPU and no NVIDIA one (e.g. Strix Halo)
         a.backend = first_run_backend()
     setting_up = a.setup or a.check or a.gguf_dir or a.model or a.model_dir or a.rebuild or a.repack or \
@@ -13858,15 +15864,26 @@ def main() -> int:
         say("Nothing is set up yet: the setup runs first, then the tuning.")
     prev = read_json(have[0]) if have else {}
     if a.check:
-        hy4 = a.model == HY4 or bool(getattr(a, "hy4_quant", None))
-        ik2 = a.model == IK2 or (a.backend == "intel" and not a.model)   # (Inkling-2-Mini's preview: its refusals, or
-                                                       #  this PC's card; the Intel backend's one model)
-        ds4 = not hy4 and not ik2 and (a.model == DS4 or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None)
+        # (Qwen4-35B-A3B: named, or a folder that holds it - tools/qwen4moe_detect.py; a dense Qwen4 there: refused)
+        q4 = a.model == QWEN4 or bool(getattr(a, "qwen4moe_quant", None)) or \
+            (not a.model and bool(qwen4_family(a.model_dir) or qwen4_family(a.gguf_dir)))
+        hy4 = not q4 and (a.model == HY4 or bool(getattr(a, "hy4_quant", None)))
+        ik2 = not q4 and (a.model == IK2 or (a.backend == "intel" and not a.model))   # (Inkling-2-Mini's preview: its
+                                                       #  refusals, or this PC's card; the Intel backend's model)
+        ds4 = not q4 and not hy4 and not ik2 and \
+            (a.model == DS4 or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None)
         if a.backend == "intel" and a.model == INTEL_GLM_QUANT:   # (its --model-dir is GLM-5.3-Flash's folder)
             ds4 = False
         quant = choose_ds4_quant(a, prev) if ds4 else None
-        pc = check_pc(a, "hy4" if hy4 else "ik2" if ik2 else "deepseek" if ds4 else "glm",
-                      gguf=ds4 and quant != "exl3")
+        if a.backend == "intel" and ds4:
+            intel_ds4_runtime_ok()
+            if quant not in INTEL_DS4_QUANTS:
+                fail(f"{Q.shown('deepseek', quant)} on Intel: only {', '.join(Q.shown('deepseek', k) for k in INTEL_DS4_QUANTS)} "
+                     "are run there for now", f"{ME} --backend intel --setup --model {Q.setup_id('deepseek', INTEL_DS4_QUANTS[0])}")
+        pc = check_pc(a, "qwen4moe" if q4 else "hy4" if hy4 else "ik2" if ik2 else "deepseek" if ds4 else "glm",
+                      gguf=ds4 and quant != "exl3", ds4_quant=quant or "exl3")
+        if q4:                                         # (the quant this PC is suggested, and where the engine computes)
+            qwen4_check_preview(a, pc)
         if hy4:                                        # (the layout and the context that fit this VRAM, or why none does)
             quant = choose_hy4_quant(a, prev if config_family(prev) == "hy4" else {})
             if quant != HY4_Q4:                        # (Tencent's own Q4_K_M: the table has no VRAM plan for it)
@@ -13874,9 +15891,21 @@ def main() -> int:
         say()
         if a.backend == "metal":
             say(f"This Mac can run Maya on Metal (experimental). Run {ME} without --check to set it up.")
+        elif q4:
+            key = getattr(a, "qwen4moe_quant", None)
+            where = getattr(a, "model_dir", None) or getattr(a, "gguf_dir", None)   # (the folder it was found in)
+            say(f"This PC can run {QWEN4_SHOWN}" + (" on its Intel Arc card (experimental)" if a.backend == "intel" else
+                                                    "") + f". Run {ME}" +
+                (f" --backend {a.backend}" if a.backend in ("hip", "intel") else "") +
+                (f" --model {Q4S.setup_id(key)}" if key else " --model qwen4") +
+                (f" --model-dir {subprocess.list2cmdline([str(where)]) if WIN else shlex.quote(str(where))}"
+                 if where else "") + " to set it up.")    # (cmd keeps single quotes: double quotes there)
         elif a.backend == "intel" and a.model == INTEL_GLM_QUANT:
             say(f"This PC can run {INTEL_GLM_SHOWN} on its Intel Arc card (experimental). Run {ME} --backend intel "
                 f"--model {INTEL_GLM_ID} to set it up.")
+        elif a.backend == "intel" and ds4:
+            say(f"This PC can run {Q.shown('deepseek', quant)} on its Intel Arc card (experimental). Run {ME} --backend "
+                f"intel --model {Q.setup_id('deepseek', quant)} to set it up.")
         elif a.backend == "intel" and hy4:
             say(f"This PC can run {Q.shown('hy4', quant)} on its Intel Arc card (experimental). Run {ME} --backend "
                 f"intel --model {Q.setup_id('hy4', quant)} to set it up.")
