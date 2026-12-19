@@ -10,6 +10,7 @@
 #include "nc_quant.h"
 #include "nc_sampler.h"
 #include "nc_serve.h"
+#include "nc_steer.h"
 #include "nc_threads.h"
 #include "nc_vision.h"
 
@@ -47,7 +48,7 @@
 namespace {
 
 const char * const ATTRIBUTION_NOTICE =
-    "NemoChonk engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya";
+    "Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya";
 
 const char * const USAGE =
     "maya-nemochonk - the NemoChonk (Mistral 5 Nano 95B-A7B Preview) engine of Project Maya\n"
@@ -67,7 +68,9 @@ const char * const USAGE =
     "  --chw WxH                dimensions when --encode-image points to a raw float32 CHW file\n"
     "  --dump-embd FILE         write --encode-image output embeddings (u32 n_rows, u32 n_embd, float32 data)\n"
     "  --max-context, --ctx N   positions a conversation holds (default: min(32768, trained context))\n"
-    "  --kv f16|q8|f32          KV / indexer cache format (default f16)\n"
+    "  --kv auto|f16|q8|f32     KV cache format (default f16; auto: f16 up to 512K then in-place q8, indexer f16)\n"
+    "  --kv-streaming MODE      keep recent KV window in VRAM + full history in pinned RAM: auto (default), on, off\n"
+    "  --kv-resident N          recent KV positions kept in VRAM when streaming (default: auto)\n"
     "  --backend cpu|cuda|hip|sycl the compute backend (default cpu)\n"
     "  --gpus LIST              GPU device ids, e.g. 0,1,2 (default: every visible device)\n"
     "  --discrete-only          skip integrated GPUs when --gpus is omitted\n"
@@ -84,6 +87,11 @@ const char * const USAGE =
     "  --drafting MODE          speculative drafting: auto (default), on, off, mtp, lookup, mtp+lookup\n"
     "  --spec-min-p P           MTP draft confidence floor (default 0.5)\n"
     "  --eos ID,...             end ids (default: llama.cpp's end-of-generation set for the vocabulary)\n"
+    "  --ablate F               a refusal direction GGUF projected out of every layer's residual writes;\n"
+    "                           --serve requests switch it (ablate=1 / ablate=0), INFO ablate=1 ablate_default=N\n"
+    "  --ablate-default on|off  on (default when --ablate is given): every request projects it; off: only ablate=1\n"
+    "  --ablate-layer N         which direction.N of the file (default: its only one)\n"
+    "  --ablate-scale F         projection strength (default: file's maya.ablate.scale, else 1)\n"
     "  --ids ID,... | --tokens F  one-shot greedy/sampled run\n"
     "  -n, --n-predict N        tokens to write (default 16)\n"
     "  --dump-logits F          write the logits rows (u32 n_vocab, u32 0, then float32 rows)\n"
@@ -97,6 +105,7 @@ const char * const USAGE =
 struct args {
     bool        serve = false, info = false, help = false, version = false, backends = false, licence = false;
     bool        sampler_test = false;
+    bool        kv_convert_test = false;
     std::string model, mtp, mmproj_path, mmi1_path, encode_image, dump_embd;
     int         vision_threads = 0;
     bool        vision_cpu = false;
@@ -106,6 +115,8 @@ struct args {
     bool        spec_min_p_given = false;
     int64_t     max_context = 0;
     std::string kv = "f16";
+    std::string kv_streaming = "auto";
+    int64_t     kv_resident = 0;
     std::string backend = "cpu";
     std::string prefill = "512";
     int64_t     prefill_chunk = 4096;
@@ -124,6 +135,10 @@ struct args {
     int64_t     ram_gb = -1;
     bool        eos_given = false;
     std::vector<int32_t> eos;
+    std::string ablate_file;
+    bool        ablate_default = true;
+    int         ablate_layer = -1;
+    double      ablate_scale = 0.0;
     bool        ids_mode = false;
     std::string ids_text, ids_flag;
     int64_t     n_predict = 16;
@@ -236,12 +251,26 @@ std::string parse_args(int argc, char ** argv, args & a) {
             a.spec_min_p_given = true;
         } else if (f == "--sampler-test") {
             a.sampler_test = true;
+        } else if (f == "--kv-convert-test") {
+            a.kv_convert_test = true;
         } else if (f == "--max-context" || f == "--ctx") {
             if (!value(v) || !to_int(v, 16, INT32_MAX, n)) { return f + " needs a number of positions from 16 up"; }
             a.max_context = n;
         } else if (f == "--kv") {
-            if (!value(v) || (v != "f16" && v != "fp16" && v != "q8" && v != "f32")) { return "--kv needs f16, q8 or f32"; }
+            if (!value(v) || (v != "auto" && v != "f16" && v != "fp16" && v != "q8" && v != "f32")) {
+                return "--kv needs auto, f16, q8 or f32";
+            }
             a.kv = v == "fp16" ? "f16" : v;
+        } else if (f == "--kv-streaming") {
+            if (!value(v) || (v != "auto" && v != "on" && v != "off")) {
+                return "--kv-streaming needs auto, on or off";
+            }
+            a.kv_streaming = v;
+        } else if (f == "--kv-resident") {
+            if (!value(v) || !to_int(v, 0, INT32_MAX, n)) {
+                return "--kv-resident needs a number of positions, 0 or more";
+            }
+            a.kv_resident = n;
         } else if (f == "--backend") {
             if (!value(v) || (v != "cpu" && v != "cuda" && v != "hip" && v != "sycl")) { return "--backend needs cpu, cuda, hip or sycl"; }
             a.backend = v;
@@ -348,11 +377,26 @@ std::string parse_args(int argc, char ** argv, args & a) {
         else if (f == "--print-text") { a.print_text = true; }
         else if (f == "--no-stop") { a.no_stop = true; }
         else if (f == "--repeatable") { /* accepted */ }
-        else if (f == "--draft-ids" || f == "--cal-file" ||
-                 f == "--profile" || f == "--vram-reserve-mib" || f == "--kv-streaming" ||
-                 f == "--kv-resident" || f == "--dflash" || f == "--control-vector" || f == "--control-vector-scaled" ||
-                 f == "--control-vector-layer-range" || f == "--cvec-mode" || f == "--cvec-dir" || f == "--ablate" ||
-                 f == "--ablate-default" || f == "--ablate-layer" || f == "--ablate-scale") {
+        else if (f == "--ablate") {
+            if (!value(a.ablate_file) || a.ablate_file.empty()) { return "--ablate needs a file"; }
+        } else if (f == "--ablate-default") {
+            if (!value(v) || (v != "on" && v != "off")) { return "--ablate-default needs on or off"; }
+            a.ablate_default = (v == "on");
+        } else if (f == "--ablate-layer") {
+            if (!value(v) || !to_int(v, 1, INT32_MAX, n)) { return "--ablate-layer needs a layer from 1 up"; }
+            a.ablate_layer = (int) n;
+        } else if (f == "--ablate-scale") {
+            char * end = nullptr;
+            if (!value(v)) { return "--ablate-scale needs a number"; }
+            const double sc = std::strtod(v.c_str(), &end);
+            if (v.empty() || end != v.c_str() + v.size() || !std::isfinite(sc) || sc <= 0.0) {
+                return "--ablate-scale needs a number above 0";
+            }
+            a.ablate_scale = sc;
+        } else if (f == "--draft-ids" || f == "--cal-file" ||
+                   f == "--profile" || f == "--vram-reserve-mib" ||
+                   f == "--dflash" || f == "--control-vector" || f == "--control-vector-scaled" ||
+                   f == "--control-vector-layer-range" || f == "--cvec-mode" || f == "--cvec-dir") {
             if (!value(v)) { return f + " needs a value"; }
             a.ignored.push_back(f + " " + v);
         } else if (f == "--ignore-cal" || f == "--recalibrate") {
@@ -449,7 +493,7 @@ int run(int argc, char ** argv) {
     args a;
     const std::string bad = parse_args(argc, argv, a);
     if (!bad.empty()) { return fail(bad, 2); }
-    if (a.help) { std::cout << USAGE; std::cout.flush(); return 0; }
+    if (a.help) { std::cout << USAGE << ATTRIBUTION_NOTICE << "\n"; std::cout.flush(); return 0; }
     if (a.version) {
         std::cout << "maya-nemochonk " << nc::engine_version() << "\n" << ATTRIBUTION_NOTICE << "\n";
         std::cout.flush();
@@ -476,6 +520,53 @@ int run(int argc, char ** argv) {
     }
     if (a.sampler_test) {
         const int n_bad = nc::sampler_test(std::cout);
+        std::cout.flush();
+        return n_bad == 0 ? 0 : 1;
+    }
+    if (a.kv_convert_test) {
+        // CPU bit-exact check: f16 -> q8 in-place conversion matches direct q8 write of fp16 values
+        int n_bad = 0;
+        const int64_t n_rows = 128;
+        const int64_t dim = 256;
+        const size_t rb_f16 = (size_t) (dim * 2);
+        const size_t rb_q8  = (size_t) ((dim / 32) * 34);
+        std::vector<uint8_t> buf(n_rows * rb_f16, 0);
+        std::vector<uint8_t> direct(n_rows * rb_q8, 0);
+        std::vector<float> tmp(dim);
+        uint64_t rng = 0x9e3779b97f4a7c15ull;
+        auto next_f = [&]() -> float {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            const uint32_t u = (uint32_t) ((rng * 2685821657736338717ull) >> 40);
+            return ((float) u / (float) (1u << 24) - 0.5f) * 8.0f;
+        };
+        for (int64_t r = 0; r < n_rows; ++r) {
+            uint16_t * h = reinterpret_cast<uint16_t *>(buf.data() + (size_t) r * rb_f16);
+            for (int64_t j = 0; j < dim; ++j) {
+                float v = (r == 0 && j < 32) ? 0.0f : (r == 1 && j == 0 ? 123.5f : next_f());
+                h[j] = nc::fp32_to_fp16(v);
+                tmp[(size_t) j] = nc::fp16_to_fp32(h[j]);
+            }
+            nc::quantize_row(nc::T_Q8_0, tmp.data(), direct.data() + (size_t) r * rb_q8, dim);
+        }
+        // In-place forward conversion (safe since rb_q8 <= rb_f16)
+        for (int64_t r = 0; r < n_rows; ++r) {
+            const uint16_t * h = reinterpret_cast<const uint16_t *>(buf.data() + (size_t) r * rb_f16);
+            for (int64_t j = 0; j < dim; ++j) { tmp[(size_t) j] = nc::fp16_to_fp32(h[j]); }
+            nc::quantize_row(nc::T_Q8_0, tmp.data(), buf.data() + (size_t) r * rb_q8, dim);
+        }
+        for (int64_t r = 0; r < n_rows; ++r) {
+            if (std::memcmp(buf.data() + (size_t) r * rb_q8, direct.data() + (size_t) r * rb_q8, rb_q8) != 0) {
+                ++n_bad;
+            }
+        }
+        std::cout << "cpu kv_convert_test: " << (n_bad == 0 ? "PASS" : "FAIL")
+                  << " (" << n_rows << " rows x " << dim << ", mismatches=" << n_bad << ")\n";
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP) || defined(NC_WITH_SYCL)
+        if (a.backend != "cpu") {
+            const int dev = a.gpus.empty() ? 0 : a.gpus[0];
+            n_bad += nc::cuda_kv_convert_self_test(dev, std::cout);
+        }
+#endif
         std::cout.flush();
         return n_bad == 0 ? 0 : 1;
     }
@@ -679,6 +770,8 @@ int run(int argc, char ** argv) {
             c.n_seq_max = std::max(1, a.parallel);
             c.n_ubatch = (uint32_t) std::max<int64_t>(1, std::min<int64_t>(a.prefill_chunk, 4096));
             c.kv = a.kv;
+            c.kv_streaming = a.kv_streaming;
+            c.kv_resident = a.kv_resident;
             c.vram_reserve_set = a.reserve_gb_given;
             c.vram_reserve = (uint64_t) ((a.reserve_gb_given ? a.reserve_gb : 0.4) * (double) (1ull << 30));
             c.mtp = want_mtp;
@@ -690,6 +783,10 @@ int run(int argc, char ** argv) {
             be = nc::make_cuda_backend(*m, c);
 #endif
         }
+    } catch (const nc::unsafe_gpu_error & e) {
+        say("maya-nemochonk: error: " + std::string(e.what()));
+        std::fflush(nullptr);
+        std::_Exit(1);
     } catch (const std::exception & e) {
         return fail(e.what(), 1);
     }
@@ -740,6 +837,32 @@ int run(int argc, char ** argv) {
         }
     }
 
+    bool ablate_loaded = false;
+    if (!a.ablate_file.empty()) {
+        try {
+            if (!be->steering(nc::steer_kind::ablation)) {
+                return fail("this backend cannot project a refusal direction out", 1);
+            }
+            nc::steer_load_options o;
+            o.layer = a.ablate_layer;
+            o.scale = a.ablate_scale;
+            std::vector<std::string> notes;
+            const nc::steer_table t = nc::load_refusal_direction(a.ablate_file, o, (int64_t) hp.n_layer,
+                                                                 (int64_t) hp.n_embd, &notes);
+            be->set_steer(t);
+            for (const std::string & n : notes) {
+                say("maya-nemochonk: WARNING - " + n);
+            }
+            ablate_loaded = true;
+            say("maya-nemochonk: refusal direction " + nc::describe_steer(t) + " from " + a.ablate_file + ", scale " +
+                strf("%g", (double) t.scale[0]) + "; INFO ablate=1 ablate_default=" +
+                (a.ablate_default ? "1" : "0") +
+                (a.ablate_default ? " (every request projects it)" : " (only a request with ablate=1)"));
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+    }
+
     if (a.ids_mode) {
         const int64_t n_prompt = (int64_t) prompt_ids.size();
         if (n_prompt + a.n_predict > ctx) { return fail("the prompt and -n do not fit the context", 2); }
@@ -774,6 +897,7 @@ int run(int argc, char ** argv) {
         try {
             const int32_t seq = be->seq_new();
             std::vector<float> logits;
+            const bool ids_ablate = ablate_loaded && a.ablate_default;
             auto finite_and_dump = [&](int64_t at) {
                 if (logits.size() != bi.n_vocab) { throw nc::error("the backend gave the wrong number of logits"); }
                 for (float x : logits) {
@@ -812,6 +936,7 @@ int run(int argc, char ** argv) {
                         nc::append_options tao;
                         tao.logits = nc::logits_mode::none;
                         tao.chunk  = a.prefill_chunk;
+                        tao.ablate = ids_ablate;
                         be->append(seq, tin, tao);
                     }
                     const nc::vision_output vout = vt.encode(pic.image, (int32_t) pic.start);
@@ -848,6 +973,7 @@ int run(int argc, char ** argv) {
                     eao.logits     = is_last_piece ? nc::logits_mode::last : nc::logits_mode::none;
                     eao.logits_out = is_last_piece ? &logits : nullptr;
                     eao.chunk      = a.prefill_chunk;
+                    eao.ablate     = ids_ablate;
                     be->append(seq, ein, eao);
                     cursor = pic.start + span_len;
                 }
@@ -859,6 +985,7 @@ int run(int argc, char ** argv) {
                     tao.logits     = nc::logits_mode::last;
                     tao.logits_out = &logits;
                     tao.chunk      = a.prefill_chunk;
+                    tao.ablate     = ids_ablate;
                     be->append(seq, tin, tao);
                 }
             } else {
@@ -869,6 +996,7 @@ int run(int argc, char ** argv) {
                 ao.logits = nc::logits_mode::last;
                 ao.logits_out = &logits;
                 ao.chunk = a.prefill_chunk;
+                ao.ablate = ids_ablate;
                 be->append(seq, in, ao);
             }
             finite_and_dump(n_prompt);
@@ -887,6 +1015,7 @@ int run(int argc, char ** argv) {
                 nc::append_options ad;
                 ad.logits = nc::logits_mode::last;
                 ad.logits_out = &logits;
+                ad.ablate = ablate_loaded && a.ablate_default;
                 be->append(seq, one, ad);
                 finite_and_dump(n_prompt + k + 1);
             }
@@ -968,6 +1097,8 @@ int run(int argc, char ** argv) {
                            hp.arch.c_str(), bi.kv_type.c_str());
     }
     so.no_reuse = no_reuse;
+    so.ablate_loaded = ablate_loaded;
+    so.ablate_default = a.ablate_default;
     so.watchdog_s = (double) watchdog;
     for (size_t i = 0; i < vf.tokens.size(); ++i) {
         if (vf.tokens[i] == "[INST]") { so.turn_id = (int32_t) i; break; }
@@ -1019,6 +1150,11 @@ int main(int argc, char ** argv) {
     try { return run(argc, argv); }
     catch (const std::bad_alloc &) {
         return fail("out of host memory (std::bad_alloc) — try a smaller --max-context, --kv q8, or lower --ram-gb", 1);
+    }
+    catch (const nc::unsafe_gpu_error & e) {
+        say("maya-nemochonk: error: " + std::string(e.what()));
+        std::fflush(nullptr);
+        std::_Exit(1);
     }
     catch (const std::exception & e) { return fail(e.what(), 1); }
 }
