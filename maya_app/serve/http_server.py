@@ -18,6 +18,7 @@ across mixed streaming and non-streaming requests.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import hmac
 import html as _html
@@ -41,7 +42,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 def _supports_dir_fd_quarantine() -> bool:
     """Return True when the host supports dir_fd + O_DIRECTORY + O_NOFOLLOW quarantine operations."""
@@ -60,9 +61,13 @@ from ..chat.dialects import (
 from ..chat.renderer import TemplateRenderError
 from .engine_process import (
     DoneStats,
+    EngineBusyError,
     EngineCrashError,
     EngineError,
+    EngineInactivityTimeoutError,
+    EngineModelTransitionError,
     EngineProcess,
+    EngineRefusalError,
     GenerationRequest,
     SlotHandle,
     stage_mmi1_temp_file,
@@ -79,13 +84,17 @@ from .web_api import (
     MAX_REQUEST_ENCODED_IMAGE_BYTES,
     PullManager,
     SavingsTracker,
+    VisionProtocolSpec,
     VisionTokenCounter,
     _is_reparse_or_symlink,
     _open_verified_parent_dir_fd,
+    ablation_status,
     build_in_scope_catalog,
+    format_report,
     build_sanitized_report,
     delete_leftover_file,
     extract_image_bytes,
+    parse_vision_protocol_info,
     probe_nvme_temps,
     scan_leftover_files,
 )
@@ -154,11 +163,25 @@ class StreamRegistryError(RuntimeError):
 _STREAM_TERMINAL_RESERVE_BYTES = 256
 
 
+def _capture_engine_info(engine: Any) -> dict[str, Any]:
+    """Capture a shallow copy of ready INFO metadata from an engine object."""
+    merged: dict[str, Any] = {}
+    hs = getattr(engine, "handshake", None)
+    hs_info = getattr(hs, "info", None)
+    if isinstance(hs_info, Mapping):
+        merged.update(hs_info)
+    eng_info = getattr(engine, "info", None)
+    if isinstance(eng_info, Mapping):
+        merged.update(eng_info)
+    return merged
+
+
 class _RuntimeSnapshot(tuple):
     """5-tuple ``(engine, tokenizer, dialect, renderer, model_id)`` carrying runtime generation metadata (R3-08)."""
 
     generation: int
     was_running: bool
+    engine_info: dict[str, Any]
 
     def __new__(
         cls,
@@ -166,10 +189,12 @@ class _RuntimeSnapshot(tuple):
         *,
         generation: int = 0,
         was_running: bool = True,
+        engine_info: Mapping[str, Any] | None = None,
     ) -> _RuntimeSnapshot:
         inst = super().__new__(cls, items)
         inst.generation = int(generation)
         inst.was_running = bool(was_running)
+        inst.engine_info = dict(engine_info) if isinstance(engine_info, Mapping) else _capture_engine_info(items[0])
         return inst
 
 
@@ -196,7 +221,7 @@ class _ResumableStreamJob:
         on_finish_fn: Callable[[str], None] | None = None,
         shared_lock: threading.RLock | None = None,
         terminal_reserve_bytes: int = _STREAM_TERMINAL_RESERVE_BYTES,
-        max_live_ttl_s: float = 3600.0,
+        max_live_ttl_s: float = 86400.0,
     ) -> None:
         self.job_id = job_id
         self.owner_id = owner_id
@@ -492,8 +517,8 @@ class _ResumableStreamRegistry:
         max_total_bytes: int = 64 * 1024 * 1024,
         max_job_bytes: int = 8 * 1024 * 1024,
         max_readers_per_job: int = 8,
-        ttl_s: float = 600.0,
-        max_live_ttl_s: float = 3600.0,
+        ttl_s: float = 86400.0,
+        max_live_ttl_s: float = 86400.0,
     ) -> None:
         self._lock = threading.RLock()
         self._jobs: dict[str, _ResumableStreamJob] = {}
@@ -1348,6 +1373,12 @@ def _parse_reasoning_effort_field(
         raise BadRequestError(
             f"invalid 'reasoning_effort': {raw!r} (unsupported reasoning_effort value)"
         )
+    # Legacy clients pair a binary switch with a nominal high/medium.
+    # That combination historically selected the model's native default.
+    if body.get("enable_thinking") is False and val in ("none", "no_think", "off", "disabled", "false"):
+        return None
+    if body.get("enable_thinking") is True and dialect_name in ("glm53", "qwen4moe") and val in ("medium", "high"):
+        return None
     return val
 
 
@@ -1363,9 +1394,9 @@ class ServeConfig:
     host: str = "127.0.0.1"
     port: int = 8080
     model_id: str = "maya-core"
-    default_max_tokens: int = 256
+    default_max_tokens: int | None = None
     enable_loop_guard: bool = True
-    request_timeout: float = 120.0
+    request_timeout: float = 120.0  # Idle time between generation progress events.
     created_ts: int = 1700000000
     web_dir: str | Path | None = None
     enable_web_ui: bool = True
@@ -1388,15 +1419,17 @@ class ServeConfig:
     instance_token: str | None = None
     release_key: str | None = None
     active_config_file: str | None = None
-    maya_version: str = "2.0.1"
+    maya_version: str = "2.0.4"
     require_control_session: bool = True
     session_ttl_s: float = 3600.0
+    slot_timeout: float = 120.0
+    first_progress_timeout: float = 600.0
 
     def __post_init__(self) -> None:
         if not str(self.maya_version or "").strip():
             from .. import __version__ as _app_ver
 
-            self.maya_version = str(_app_ver or "2.0.1").strip() or "2.0.1"
+            self.maya_version = str(_app_ver or "2.0.4").strip() or "2.0.4"
 
 
 @dataclass
@@ -1521,33 +1554,41 @@ def _apply_tool_choice_filter(
     outcome: GenerationOutcome,
     mode: str,
     forced_name: str | None,
+    tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
-    """Enforce parsed ``tool_choice`` constraints on the collected ``GenerationOutcome``."""
+    """Bind only complete, directly emitted argument objects to a forced name."""
     if mode == "none":
         outcome.tool_calls = []
-        if outcome.finish_reason == "tool_calls":
-            outcome.finish_reason = "stop"
-        return
-    if mode == "named" and forced_name:
-        matched = [tc for tc in outcome.tool_calls if tc.name == forced_name]
-        if matched:
-            outcome.tool_calls = matched
-            outcome.finish_reason = "tool_calls"
-            return
-        # If the model returned JSON arguments directly without a call wrapper, bind to forced_name.
-        raw_txt = (outcome.answer_text or "").strip()
-        args_obj: dict[str, Any] = {}
-        if raw_txt.startswith("{") and raw_txt.endswith("}"):
+    elif mode == "named" and forced_name:
+        if outcome.tool_calls:
+            outcome.tool_calls = [tc for tc in outcome.tool_calls if tc.name == forced_name]
+        elif outcome.finish_reason in ("stop", "stop_sequence"):
             try:
-                parsed = json.loads(raw_txt)
-                if isinstance(parsed, Mapping):
-                    args_obj = dict(parsed)
-            except ValueError:
-                pass
-        outcome.tool_calls = [ToolCall(id=f"call_{uuid.uuid4().hex[:12]}", name=forced_name, arguments=args_obj)]
+                args = strict_json_loads(outcome.answer_text or "")
+            except (ValueError, RecursionError):
+                return
+            if not isinstance(args, dict):
+                return
+            for tool in tools or ():
+                if not isinstance(tool, Mapping):
+                    continue
+                fn = tool.get("function", tool)
+                if not isinstance(fn, Mapping) or fn.get("name") != forced_name:
+                    continue
+                schema = fn.get("parameters")
+                if schema is None:
+                    schema = fn.get("input_schema")
+                if schema is not None:
+                    if not isinstance(schema, Mapping):
+                        return
+                    required = schema.get("required", [])
+                    if not isinstance(required, list) or any(not isinstance(k, str) or k not in args for k in required):
+                        return
+            outcome.tool_calls = [ToolCall(id=f"call_{uuid.uuid4().hex[:12]}", name=forced_name, arguments=args)]
+    if mode in ("named", "required") and outcome.tool_calls:
         outcome.finish_reason = "tool_calls"
-    elif mode == "required" and outcome.tool_calls:
-        outcome.finish_reason = "tool_calls"
+    elif not outcome.tool_calls and outcome.finish_reason == "tool_calls":
+        outcome.finish_reason = "stop"
 
 
 # ---------------------------------------------------------------------------
@@ -1566,7 +1607,7 @@ class _LocalSessionManager:
         self._sessions: dict[str, tuple[float, str, str, str]] = {}
         # owner_cookie_handle -> (expires_at, owner_id)
         self._owners: dict[str, tuple[float, str]] = {}
-        self._owner_ttl_s = max(self._ttl_s * 6.0, 21600.0)
+        self._owner_ttl_s = max(self._ttl_s * 6.0, 86400.0)
 
     def _prune_locked(self, now: float) -> None:
         expired = [tok for tok, (exp, _, _, _) in self._sessions.items() if exp <= now]
@@ -1661,6 +1702,14 @@ _STRICT_CSP_HEADER = (
     "frame-ancestors 'none'"
 )
 
+_PREVIEW_CSP_HEADER = (
+    "sandbox allow-scripts allow-pointer-lock allow-modals; "
+    "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; "
+    "frame-ancestors 'self'"
+)
+
+_PREVIEW_FRAME_ASSETS = frozenset({"preview-frame.html", "preview-frame.js"})
+
 
 class MayaRequestHandler(BaseHTTPRequestHandler):
     """HTTP/1.1 handler supporting keep-alive and chunked SSE streaming."""
@@ -1680,8 +1729,10 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             max_body_bytes=self.server.config.max_body_bytes,
         )
 
-    def _read_request_body(self) -> bytes:
+    def _read_request_body(self, *, cap: int | None = None) -> bytes:
         limit = self._max_body_bytes()
+        if cap is not None:
+            limit = min(limit, cap)
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
             buf = bytearray()
@@ -1807,15 +1858,20 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         *,
         cache_control: str | None = None,
         extra_headers: Mapping[str, str] | None = None,
+        omit_x_frame_options: bool = False,
+        csp_header: str | None = None,
     ) -> None:
         close = self._client_wants_close()
         self.close_connection = close
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        if not omit_x_frame_options:
+            self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        if content_type.startswith("text/html"):
+        if csp_header is not None:
+            self.send_header("Content-Security-Policy", csp_header)
+        elif content_type.startswith("text/html"):
             self.send_header("Content-Security-Policy", _STRICT_CSP_HEADER)
         if cache_control is not None:
             self.send_header("Cache-Control", cache_control)
@@ -1858,6 +1914,10 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         cfg_host = str(self.server.config.host or "127.0.0.1").strip().lower()
         return cfg_host in ("0.0.0.0", "::")
 
+    def _is_loopback_bind(self) -> bool:
+        cfg_host = str(self.server.config.host or "127.0.0.1").strip().lower()
+        return cfg_host in ("", "127.0.0.1", "localhost", "::1")
+
     def _bound_authority(self) -> str:
         """Return the SINGLE exact bound authority (exact bound host + effective port) (P0-S1)."""
         port = int(getattr(self.server, "bound_port", self.server.config.port))
@@ -1887,7 +1947,11 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         raw_host = str(host_vals[0] or "").strip().lower()
         if not raw_host:
             return False
-        return raw_host in self._allowed_hosts()
+        if raw_host in self._allowed_hosts():
+            return True
+        if not self.server.config.api_key and not self.server.config.control_api_key:
+            return self._is_valid_network_service_host_header()
+        return False
 
     def _has_sec_fetch_header(self) -> bool:
         """Return True if ANY non-empty ``Sec-Fetch-*`` browser fetch header is present (P0-2)."""
@@ -1904,13 +1968,15 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _is_valid_network_service_host_header(self) -> bool:
-        """Validate a network service Host authority on wildcard (0.0.0.0 / ::) binds.
+        """Validate a network service / reverse-proxy Host authority on non-loopback (0.0.0.0 / :: / LAN) binds.
 
         Strictly validates syntax (no CR/LF, control bytes, whitespace, userinfo,
-        path/query/fragment, duplicate Host headers, or malformed IP/hostname) and
-        enforces exact bound port.
+        path/query/fragment, duplicate Host headers, unspecified/multicast IPs, or
+        malformed IP/hostname) while allowing either no ``:port`` or any valid TCP
+        port ``1..65535`` so reverse proxies (Nginx/Caddy/Traefik/Cloudflare/Tailscale)
+        forwarding port 80/443 or an external port work without rewriting ``Host``.
         """
-        if not self._is_wildcard_bind():
+        if self._is_loopback_bind():
             return False
         host_vals = self.headers.get_all("Host") or []
         if len(host_vals) != 1:
@@ -1923,7 +1989,6 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             return False
         if any(bad in raw for bad in ("@", "/", "\\", "?", "#", ";", "%")):
             return False
-        port = int(getattr(self.server, "bound_port", self.server.config.port))
         if raw.startswith("["):
             close_idx = raw.find("]")
             if close_idx <= 1:
@@ -1931,11 +1996,10 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             ip_part = raw[1:close_idx]
             rest = raw[close_idx + 1:]
             if rest == "":
-                if port != 80:
-                    return False
+                pass
             elif rest.startswith(":"):
                 port_str = rest[1:]
-                if not re.fullmatch(r"[1-9][0-9]{0,4}", port_str) or int(port_str) != port:
+                if not re.fullmatch(r"[1-9][0-9]{0,4}", port_str) or not (1 <= int(port_str) <= 65535):
                     return False
             else:
                 return False
@@ -1951,11 +2015,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             if raw.count(":") != 1:
                 return False
             host_part, port_str = raw.split(":", 1)
-            if not re.fullmatch(r"[1-9][0-9]{0,4}", port_str) or int(port_str) != port:
+            if not re.fullmatch(r"[1-9][0-9]{0,4}", port_str) or not (1 <= int(port_str) <= 65535):
                 return False
         else:
-            if port != 80:
-                return False
             host_part = raw
 
         host_low = host_part.lower()
@@ -1998,17 +2060,17 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         is_browser = self._has_browser_fetch_headers()
         if not is_browser:
             return False, True
-        if not raw_host or raw_host not in self._allowed_hosts():
+        if not raw_host or not self._is_valid_host_header():
             return True, False
-        expected_origin = f"http://{raw_host}"
+        expected_origins = (f"http://{raw_host}", f"https://{raw_host}")
         if sfs and sfs not in ("same-origin", "none"):
             return True, False
-        if origin and origin != expected_origin:
+        if origin and origin not in expected_origins:
             return True, False
         if referer:
             rp = urlsplit(referer)
             ref_origin = f"{rp.scheme}://{rp.netloc}".lower() if rp.scheme and rp.netloc else ""
-            if ref_origin != expected_origin:
+            if ref_origin not in expected_origins:
                 return True, False
         return True, True
 
@@ -2128,38 +2190,97 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.wfile.flush()
 
-    def _safe_engine_error_message(self, exc: BaseException) -> str:
-        """Map engine errors to fixed allowlisted capacity/availability messages (ZERO raw exception/path/secret leaks, P1-06)."""
+    def _classify_engine_error(self, exc: BaseException) -> tuple[str, str]:
+        """Classify an engine error into a sanitised ``(reason_code, message)`` pair with zero raw leaks."""
         raw = str(exc).lower()
+        explicit = getattr(exc, "reason_code", None)
+        if isinstance(exc, EngineBusyError) or explicit == "slot_busy_timeout":
+            return ("slot_busy_timeout", "engine is busy; retry shortly")
+        if (
+            isinstance(exc, EngineInactivityTimeoutError)
+            or explicit == "generation_inactivity_timeout"
+            or isinstance(exc.__cause__, TimeoutError)
+            or "generation timed out" in raw
+        ):
+            return ("generation_inactivity_timeout", "engine timed out waiting for generation progress")
+        if (
+            isinstance(exc, EngineModelTransitionError)
+            or explicit == "model_transition"
+            or "model transition" in raw
+            or "model changed" in raw
+        ):
+            if "model changed" in raw:
+                return ("model_transition", "model changed before request admission; retry")
+            return ("model_transition", "model transition in progress; retry shortly")
+        if (
+            isinstance(exc, EngineCrashError)
+            or explicit == "engine_child_exit"
+            or "engine crashed" in raw
+            or "unexpected eof" in raw
+            or "engine is not running" in raw
+            or "engine stopped while waiting" in raw
+            or "failed writing gen" in raw
+        ):
+            return ("engine_child_exit", "engine process exited unexpectedly; retry shortly")
         if "vram headroom" in raw:
-            return "out of VRAM headroom during KV cache growth; reduce --max-context or --parallel"
+            return ("engine_refusal", "out of VRAM headroom during KV cache growth; reduce --max-context or --parallel")
         if "vram" in raw or "out of memory" in raw or "oom" in raw:
-            return "insufficient VRAM budget; reduce --max-context, lower --parallel, or enable --kv q8_0"
+            return ("engine_refusal", "insufficient VRAM budget; reduce --max-context, lower --parallel, or enable --kv q8_0")
         if "context" in raw or "prompt exceeds" in raw or "too long" in raw or "n_ctx" in raw:
             max_ctx = getattr(self.server.engine, "max_context", None)
             if isinstance(max_ctx, int) and max_ctx > 0:
-                return f"prompt exceeds maximum context length ({max_ctx})"
-            return "prompt exceeds maximum context length"
-        if "invalid token" in raw:
-            return "invalid token id outside model vocabulary"
-        if "model transition" in raw:
-            return "model transition in progress; retry shortly"
-        if "model changed" in raw:
-            return "model changed before request admission; retry"
+                return ("engine_refusal", f"prompt exceeds maximum context length ({max_ctx})")
+            return ("engine_refusal", "prompt exceeds maximum context length")
+        if "invalid token" in raw or "outside vocabulary" in raw or "outside the vocabulary" in raw:
+            return ("engine_refusal", "invalid token id outside model vocabulary")
         if "backend fault" in raw or "device error" in raw:
-            return "backend fault during generation"
-        return "engine unavailable during generation"
+            return ("backend_fault", "backend fault during generation")
+        if isinstance(exc, EngineRefusalError) or explicit == "engine_refusal" or "geni:" in raw or "engine returned err" in raw:
+            if any(tok in raw for tok in ("geni:", "picture", "vision", "mmproj", "image")):
+                return ("engine_refusal", "engine refused multimodal image request")
+            return ("engine_refusal", "engine refused the request")
+        return ("engine_unavailable", "engine unavailable during generation")
 
-    def _send_openai_error(self, status: int, message: str, err_type: str = "invalid_request_error") -> None:
+    def _safe_engine_error_code(self, exc: BaseException) -> str:
+        return self._classify_engine_error(exc)[0]
+
+    def _safe_engine_error_message(self, exc: BaseException) -> str:
+        """Map engine errors to fixed allowlisted capacity/availability messages (ZERO raw exception/path/secret leaks, P1-06)."""
+        return self._classify_engine_error(exc)[1]
+
+    def _send_openai_error(
+        self,
+        status: int,
+        message: str,
+        err_type: str = "invalid_request_error",
+        code: str | None = None,
+    ) -> None:
+        err_obj: dict[str, Any] = {"message": message, "type": err_type, "code": code}
+        extra_headers: dict[str, str] | None = None
+        if code is not None:
+            err_obj["reason"] = code
+            if status == 503:
+                extra_headers = {"X-Maya-Error-Reason": code}
+        self._send_json(status, {"error": err_obj}, extra_headers=extra_headers)
+
+    def _send_anthropic_error(
+        self,
+        status: int,
+        message: str,
+        err_type: str = "invalid_request_error",
+        code: str | None = None,
+    ) -> None:
+        err_obj: dict[str, Any] = {"type": err_type, "message": message}
+        extra_headers: dict[str, str] | None = None
+        if code is not None:
+            err_obj["code"] = code
+            err_obj["reason"] = code
+            if status == 503:
+                extra_headers = {"X-Maya-Error-Reason": code}
         self._send_json(
             status,
-            {"error": {"message": message, "type": err_type, "code": None}},
-        )
-
-    def _send_anthropic_error(self, status: int, message: str, err_type: str = "invalid_request_error") -> None:
-        self._send_json(
-            status,
-            {"type": "error", "error": {"type": err_type, "message": message}},
+            {"type": "error", "error": err_obj},
+            extra_headers=extra_headers,
         )
 
     def _begin_chunked_sse(self, extra_headers: Mapping[str, str] | None = None) -> None:
@@ -2214,13 +2335,13 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:  # noqa: N802
         close = self._client_wants_close()
         self.close_connection = close
-        if not self._is_valid_host_header():
+        if not (self._is_valid_host_header() or self._is_valid_network_service_host_header()):
             self._send_openai_error(403, "invalid Host header", "forbidden")
             return
         raw_host = (self.headers.get("Host") or "").strip().lower()
         origin = (self.headers.get("Origin") or "").strip()
-        expected_origin = f"http://{raw_host}"
-        if origin and origin.lower() != expected_origin:
+        expected_origins = (f"http://{raw_host}", f"https://{raw_host}")
+        if origin and origin.lower() not in expected_origins:
             self.send_response(403)
             self.send_header("Vary", "Origin")
             self.send_header("Content-Length", "0")
@@ -2323,14 +2444,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     return
             elif network_host_ok:
                 has_key_gate = bool(self.server.config.api_key or self.server.config.control_api_key)
-                if not has_key_gate:
-                    self._send_openai_error(
-                        403,
-                        "network inference on wildcard bind requires a configured API key",
-                        "forbidden",
-                    )
-                    return
-                if not self._is_authorized():
+                if has_key_gate and not self._is_authorized():
                     self._send_openai_error(401, "unauthorized", "authentication_error")
                     return
             else:
@@ -2342,6 +2456,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
         control_paths = {
+            "/attach",
             "/settings",
             "/api/models/settings",
             "/api/models/switch",
@@ -2393,20 +2508,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 )
             elif network_host_ok:
                 has_key_gate = bool(self.server.config.api_key or self.server.config.control_api_key)
-                if not has_key_gate:
-                    try:
-                        self._read_request_body()
-                    except RequestBodyTooLargeError:
-                        self.close_connection = True
-                    except ValueError:
-                        pass
-                    msg = "network inference on wildcard bind requires a configured API key"
-                    if path == "/v1/messages":
-                        self._send_anthropic_error(403, msg, "permission_error")
-                    else:
-                        self._send_openai_error(403, msg, "forbidden")
-                    return
-                ok_auth = self._is_authorized()
+                ok_auth = self._is_authorized() if has_key_gate else True
             else:
                 is_browser, same_origin = self._is_same_origin_browser_request()
                 if is_browser and not same_origin:
@@ -2417,7 +2519,10 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     ok_auth = self._is_authorized() or (self._request_session_owner() is not None)
             if not ok_auth:
                 try:
-                    self._read_request_body()
+                    if path == "/attach":
+                        self.close_connection = True
+                    else:
+                        self._read_request_body()
                 except RequestBodyTooLargeError:
                     self.close_connection = True
                 except ValueError:
@@ -2441,6 +2546,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             "/v1/maya/cancel": self._handle_maya_cancel_post,
             "/v1/messages": self._handle_anthropic_messages,
             "/v1/responses": self._handle_v1_responses,
+            "/attach": self._handle_attach_post,
             "/settings": self._handle_settings_post,
             "/api/models/settings": self._handle_api_models_settings_post,
             "/api/models/switch": self._handle_api_models_switch_post,
@@ -2626,11 +2732,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             else:
                 self._send_openai_error(401, "valid API key required to establish session", "authentication_error")
                 return
-        elif self._is_loopback_client():
-            assigned_scope = "control"
         else:
-            self._send_openai_error(403, "remote session bootstrap requires configured API key", "forbidden")
-            return
+            assigned_scope = "control"
 
         existing_owner = self._request_session_owner(require_csrf_if_present=False)
         cookie_handle = self._read_cookie("maya_owner")
@@ -2640,7 +2743,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         )
         tok, csrf, _owner, ttl_s = self.server.session_manager.issue(owner_id=owner_id, scope=assigned_scope)
         extra_hdrs = {
-            "Set-Cookie": f"maya_owner={handle}; HttpOnly; SameSite=Strict; Path=/",
+            "Set-Cookie": f"maya_owner={handle}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400",
             "Cache-Control": "no-store",
         }
         self._send_json(
@@ -2795,12 +2898,12 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         if default_no_js in html_text:
             html_text = html_text.replace(default_no_js, _html.escape(loc_no_js, quote=False), 1)
         extra_hdrs: dict[str, str] = {"Vary": "Accept-Language"}
-        # Inject short-lived local session + bound CSRF meta tags when no external API key gate is active.
-        if not self.server.config.api_key and not self.server.config.control_api_key and self._is_loopback_client():
+        # Inject short-lived session + bound CSRF meta tags when no external API key gate is active.
+        if not self.server.config.api_key and not self.server.config.control_api_key:
             cookie_handle = self._read_cookie("maya_owner")
             handle, owner_id, _is_new = self.server.session_manager.resolve_or_create_owner(cookie_handle)
             tok, csrf, _owner, _ttl = self.server.session_manager.issue(owner_id=owner_id)
-            extra_hdrs["Set-Cookie"] = f"maya_owner={handle}; HttpOnly; SameSite=Strict; Path=/"
+            extra_hdrs["Set-Cookie"] = f"maya_owner={handle}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
             meta = (
                 f'  <meta name="maya-session-token" content="{tok}">\n'
                 f'  <meta name="maya-csrf-token" content="{csrf}">\n'
@@ -2832,6 +2935,24 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close" if close else "keep-alive")
         self.end_headers()
 
+    def _read_preview_asset(self, name: str) -> bytes | None:
+        """Read allowlisted preview-frame asset safely without symlinks."""
+        if name not in _PREVIEW_FRAME_ASSETS:
+            return None
+        data = self._read_inventory_asset(name)
+        if data is not None:
+            return data
+        web_dir = self.server.web_dir
+        if web_dir is None or _is_reparse_or_symlink(web_dir):
+            return None
+        cand = web_dir.resolve() / name
+        if _is_reparse_or_symlink(cand) or not cand.is_file():
+            return None
+        try:
+            return cand.read_bytes()
+        except OSError:
+            return None
+
     def _handle_web_asset(self, name: str) -> None:
         web_dir = self.server.web_dir
         if not self.server.config.enable_web_ui or web_dir is None:
@@ -2841,6 +2962,23 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         mime = _WEB_MIME_TYPES.get(ext)
         if mime is None or "/" in name or "\\" in name:
             self._send_openai_error(404, f"unknown asset: /web/{name}", "not_found")
+            return
+        if name in _PREVIEW_FRAME_ASSETS:
+            data = self._read_preview_asset(name)
+            if data is None:
+                self._send_openai_error(404, f"asset not found: /web/{name}", "not_found")
+                return
+            if name == "preview-frame.html":
+                self._send_bytes(
+                    200,
+                    data,
+                    mime,
+                    cache_control="no-cache",
+                    omit_x_frame_options=True,
+                    csp_header=_PREVIEW_CSP_HEADER,
+                )
+            else:
+                self._send_bytes(200, data, mime, cache_control="no-cache")
             return
         data = self._read_inventory_asset(name)
         if data is None:
@@ -2883,6 +3021,42 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             self._send_openai_error(404, f"font not found: /fonts/{name}", "not_found")
             return
         self._send_bytes(200, data, "font/woff2", cache_control="max-age=86400")
+
+    def _handle_attach_post(self) -> None:
+        from . import attach
+
+        if self.headers.get_content_type() != "application/octet-stream":
+            self.close_connection = True
+            self._send_openai_error(415, "attachments require application/octet-stream")
+            return
+        try:
+            data = self._read_request_body(cap=attach.MAX_BYTES)
+        except RequestBodyTooLargeError as exc:
+            self._send_openai_error(413, str(exc), "request_too_large")
+            return
+        except BadRequestError:
+            self.close_connection = True
+            self._send_openai_error(400, "invalid attachment body")
+            return
+        if not data:
+            self._send_openai_error(400, "empty attachment")
+            return
+        name = unquote(self.headers.get("X-File-Name") or "file").replace("\\", "/").split("/")[-1][:255]
+        try:
+            result = attach.extract(name, data, **self._attachment_options())
+        except Exception:
+            self._send_openai_error(400, "the attachment could not be read")
+            return
+        self._send_json(400 if "error" in result else 200, result)
+
+    def _attachment_options(self) -> dict[str, Any]:
+        info = getattr(self.server.engine, "info", {}) or {}
+        cfg = self.server.supervisor.active_spec.config or {}
+        images = info.get("vision", info.get("images", (cfg.get("settings") or {}).get("vision")))
+        return {
+            "want_images": str(images).lower() not in ("none", "false", "0", "off", ""),
+            "text_limit": min(4 << 20, 3 * int(self.server.engine.max_context or 32768)),
+        }
 
     def _handle_settings_get(self) -> None:
         cfg = self.server.config
@@ -2943,10 +3117,28 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         payload["load_progress"] = sup["progress"]
         payload["loading"] = sup["loading"]
         payload["loaded"] = sup["loaded"]
+        if not sup["loaded"]:
+            payload["settings_restart"] = False
+            payload["context_reload"] = False
         payload["load_detail"] = sup["phase"]
         payload["load_s"] = sup["load_s"]
         payload["lazy_load"] = sup["lazy_load"]
         payload["active_model"] = sup["model_id"]
+        payload["can_unload"] = True
+        payload["port"] = self.server.bound_port
+        payload["defaults"] = self.server.models_controller.get_shared_settings()["defaults"]
+        payload["pull"] = self.server.pull_manager.status()
+        opts = self._attachment_options()
+        payload["ablate"] = ablation_status(self.server.engine.health())
+        payload["images"] = opts["want_images"]
+        payload["max_text_file"] = opts["text_limit"]
+        payload["max_context"] = self.server.engine.max_context
+        for row in payload["models"]:
+            if row.get("ok"):
+                row["port"] = self.server.bound_port
+                if row["running"] and payload["ablate"]["available"] and not row["ablate"]["available"]:
+                    row["ablate"] = {**payload["ablate"], "default": row["settings"].get(
+                        "ablate_default", "on" if payload["ablate"]["default"] else "off") == "on"}
         self._send_json(200, payload)
 
     def _handle_api_models_settings_post(self) -> None:
@@ -2969,6 +3161,27 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 {"error": {"message": str(exc), "type": "invalid_request_error", "code": exc.code}},
             )
             return
+        raw_s = body.get("settings") if isinstance(body, Mapping) else None
+        ctx_edited = isinstance(raw_s, Mapping) and any(
+            isinstance(raw_s.get(k), int) and not isinstance(raw_s.get(k), bool) and int(raw_s[k]) >= 16
+            for k in ("ctx_max", "context", "max_context")
+        )
+        if (
+            not bool(body.get("dry_run", False))
+            and out.get("ok")
+            and ctx_edited
+            and out.get("file") == self.server.models_controller.active_file
+        ):
+            self.server._explicit_cli_context = None
+            if self.server._context_override is not None:
+                self.server._context_override = None
+                self.server._save_server_settings()
+            try:
+                cfg_p = self.server.models_controller._resolve_config_path(out["file"])
+                cfg_r = config_store.read_config(cfg_p, strict_scope=True)
+                out["command"] = self.server.models_controller._build_command_preview(cfg_r.config)
+            except Exception:
+                pass
         self._send_json(200, out)
 
     def _handle_api_models_switch_post(self) -> None:
@@ -3003,8 +3216,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 },
             )
             return
-        except EngineError:
-            self._send_openai_error(503, "engine unavailable during model switch", "server_error")
+        except EngineError as exc:
+            self._send_openai_error(503, "engine unavailable during model switch", "server_error", code=self._safe_engine_error_code(exc))
             return
         self._send_json(200, out)
 
@@ -3041,7 +3254,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, out)
 
     def _handle_api_catalog_get(self) -> None:
-        self._send_json(200, build_in_scope_catalog())
+        catalog = build_in_scope_catalog()
+        catalog["pull"] = self.server.pull_manager.status()
+        self._send_json(200, catalog)
 
     def _handle_api_context_get(self) -> None:
         sup = self.server.supervisor.status()
@@ -3078,8 +3293,13 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 "max_context": int(max_ctx),
                 "model_max_context": int(catalog_max_ctx or range_max),
                 "range": {"min": 4096, "max": int(range_max)},
+                "min": 4096, "max": min(1048576, int(range_max)),
+                "tested": int(catalog_max_ctx or range_max),
+                "saved_context": eff_ovr,
                 "load_s": sup.last_load_s,
                 "model": self.server.config.model_id,
+                "reloads": bool(self.server.supervisor.has_engine_factory and self.server.config.enable_web_ui),
+                "reload": self.server.get_reload_state(),
             },
         )
 
@@ -3093,9 +3313,19 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         except (ValueError, BadRequestError) as exc:
             self._send_openai_error(400, str(exc))
             return
+        self.server._explicit_cli_context = None
         self.server._context_override = int(ctx)
         self.server._save_server_settings()
-        self._send_json(200, {"ok": True, "context": int(ctx), "persisted": True, "reloading": False})
+        self.server.persist_active_model_context(int(ctx))
+        reloading = False
+        want_reload = bool(body.get("reload", self.server.config.enable_web_ui))
+        if self.server.supervisor.has_engine_factory and want_reload:
+            try:
+                reloading = self.server.trigger_context_reload(int(ctx))
+            except ModelsControlError as exc:
+                self._send_openai_error(exc.status, str(exc), exc.code)
+                return
+        self._send_json(200, {"ok": True, "context": int(ctx), "persisted": True, "reloading": reloading})
 
     def _resolved_library_file(self) -> Path | None:
         """Resolve authoritative library.json path from explicit ServeConfig (never guessing parent dir, P0-S2)."""
@@ -3247,6 +3477,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                         "weights_deleted": False,
                         "freed_bytes": planned_bytes,
                         "files": plan_names,
+                        "items": [{"path": path.name, "bytes": ident[2], "what": "gguf"}
+                                  for path, ident in weight_targets],
+                        "bytes": planned_bytes,
                     },
                 )
                 return
@@ -5140,6 +5373,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 "port": self.server.bound_port,
                 "saved_port": self.server._port_override or self.server.bound_port,
                 "host": self.server.config.host,
+                "restarts": False,
+                "saved": self.server._server_settings_path is not None,
             },
         )
 
@@ -5205,7 +5440,15 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             decode_peak_tps=self.server.savings_tracker.decode_peak_tps,
             nvme_temps=probe_nvme_temps(),
         )
-        self._send_json(200, report)
+        fmt = parse_qs(urlsplit(self.path).query).get("format")
+        # Keep the original JSON contract for API clients without a format preference.
+        if fmt == ["json"] or (not fmt and not self.headers.get("X-Maya-Requested-With")
+                                and "text/plain" not in self.headers.get("Accept", "")):
+            self._send_json(200, report)
+            return
+        from .. import __version__
+        text = format_report(report, self.server.config.maya_version or __version__)
+        self._send_bytes(200, text.encode("utf-8"), "text/plain; charset=utf-8", cache_control="no-store")
 
     def _handle_api_savings_get(self) -> None:
         self._send_json(200, self.server.savings_tracker.savings_snapshot())
@@ -5219,7 +5462,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         except BadRequestError as exc:
             self._send_openai_error(400, str(exc))
             return
-        self._send_json(200, self.server.savings_tracker.reset())
+        self._send_json(200, self.server.savings_tracker.reset_savings())
 
     def _handle_api_savings_prices_post(self) -> None:
         try:
@@ -5256,17 +5499,32 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         except BadRequestError as exc:
             self._send_openai_error(400, str(exc))
             return
-        self._send_json(200, self.server.savings_tracker.reset())
+        periods = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("period", ["all"])
+        try:
+            if len(periods) != 1:
+                raise ValueError("expected one period")
+            result = self.server.savings_tracker.reset_usage(periods[0])
+        except ValueError as exc:
+            self._send_openai_error(400, str(exc))
+            return
+        self._send_json(200, result)
+
+    def _thinking_budget_max_level(self) -> int | None:
+        mid = str(self.server.config.model_id or "").strip().lower()
+        if mid in ("glm53", "glm-5.3", "glm-5.3-flash") or mid.startswith("glm"):
+            return 32768
+        return None
 
     def _handle_api_thinking_budget_get(self) -> None:
-        self._send_json(
-            200,
-            {
-                "budget": self.server._thinking_budget_default,
-                "supported": True,
-                "saved": self.server._thinking_budget_default,
-            },
-        )
+        max_lvl = self._thinking_budget_max_level()
+        payload: dict[str, Any] = {
+            "budget": int(self.server._thinking_budget_default or 0),
+            "supported": True,
+            "saved": self.server._server_settings_path is not None,
+        }
+        if max_lvl is not None:
+            payload["max_level"] = max_lvl
+        self._send_json(200, payload)
 
     def _handle_api_thinking_budget_post(self) -> None:
         try:
@@ -5276,21 +5534,25 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 self.server._thinking_budget_default = None
             else:
                 val = _parse_int_field(body, "budget", min_val=0)
+                assert val is not None
+                if val != 0 and not (256 <= val <= 1048576):
+                    raise BadRequestError("'budget' must be 0 or between 256 and 1048576")
                 self.server._thinking_budget_default = val
         except (ValueError, BadRequestError) as exc:
             self._send_openai_error(400, str(exc))
             return
         self.server._save_server_settings()
-        self._send_json(
-            200,
-            {
-                "ok": True,
-                "budget": self.server._thinking_budget_default,
-                "supported": True,
-                "persisted": True,
-                "saved": self.server._thinking_budget_default,
-            },
-        )
+        max_lvl = self._thinking_budget_max_level()
+        payload: dict[str, Any] = {
+            "ok": True,
+            "budget": int(self.server._thinking_budget_default or 0),
+            "supported": True,
+            "persisted": True,
+            "saved": self.server._server_settings_path is not None,
+        }
+        if max_lvl is not None:
+            payload["max_level"] = max_lvl
+        self._send_json(200, payload)
 
     def _handle_api_update_get(self) -> None:
         self._send_json(200, dict(self.server._update_status))
@@ -5377,9 +5639,26 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         """Unified prompt rendering, pre-allocation image budget enforcement, and exact per-image prompt positions (P1-03 / P1-S4)."""
         if snapshot is not None:
             _eng, tokenizer, _dialect, renderer, _mid = snapshot
+            captured_info = getattr(snapshot, "engine_info", None)
+            if not isinstance(captured_info, Mapping):
+                captured_info = _capture_engine_info(_eng)
         else:
+            _eng = self.server.engine
             tokenizer = self.server.tokenizer
             renderer = self.server._template_renderer
+            _mid = self.server.config.model_id
+            captured_info = _capture_engine_info(_eng)
+
+        raw_tok_vocab = getattr(getattr(tokenizer, "_tok", None), "vocab_size", None)
+        tok_vocab = raw_tok_vocab if (isinstance(raw_tok_vocab, int) and not isinstance(raw_tok_vocab, bool) and raw_tok_vocab > 0) else None
+        try:
+            vision_spec: VisionProtocolSpec = parse_vision_protocol_info(
+                captured_info,
+                vocab_size=tok_vocab,
+                model_id=_mid,
+            )
+        except ValueError as exc:
+            raise EngineRefusalError(f"invalid vision token id in engine info: {exc}") from exc
 
         imgs = extract_prompt_images(messages)
         raw_images: list[bytes] = []
@@ -5395,19 +5674,20 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             raw_images.append(raw_bytes)
 
         # Decode and count images passing remaining decoded RGB budget BEFORE allocation (P1-S4)!
-        decoded_images: list[tuple[int, bool, tuple[int, int, bytes]]] = []
+        decoded_images: list[tuple[int, bool, tuple[int, int, bytes], tuple[int, int] | None]] = []
         remaining_decoded = MAX_REQUEST_DECODED_IMAGE_BYTES
         for raw_bytes in raw_images:
-            cnt, is_exact, (w, h, rgb) = self.server.vision_counter.count_image(
+            cnt, is_exact, (w, h, rgb), grid = self.server.vision_counter.count_image_geometry(
                 raw_bytes,
                 max_decoded_bytes=remaining_decoded,
+                vision_spec=vision_spec,
             )
             remaining_decoded -= len(rgb)
             if remaining_decoded < 0:
                 raise BadRequestError(
                     f"combined decoded image payload exceeds request limit ({MAX_REQUEST_DECODED_IMAGE_BYTES} bytes)"
                 )
-            decoded_images.append((int(cnt), bool(is_exact), (w, h, rgb)))
+            decoded_images.append((int(cnt), bool(is_exact), (w, h, rgb), grid))
 
         # Replace each image content block in-place with a unique sentinel so we compute EXACT per-image prompt token positions (P1-03)!
         sentinel_prefix = f"__MAYA_IMG_SLOT_{secrets.token_hex(8)}_"
@@ -5443,46 +5723,76 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         image_counts: list[dict[str, Any]] = []
         total_vision_tokens = 0
         vision_exact = True
-        pad_tid = 0
+        pad_tid = vision_spec.image_token
 
         if not decoded_images:
             return list(tokenizer.encode(rendered)), mmi_pics, image_counts, 0, True
 
-        prompt_ids: list[int] = []
+        text_segments: list[str] = []
         cursor_str = rendered
-        for idx, (cnt, is_exact, (w, h, rgb)) in enumerate(decoded_images):
+        for idx in range(len(decoded_images)):
             s_tok = sentinels[idx] if idx < len(sentinels) else ""
             if s_tok and s_tok in cursor_str:
                 before, cursor_str = cursor_str.split(s_tok, 1)
-                if before:
-                    prompt_ids.extend(tokenizer.encode(before))
+                text_segments.append(before)
             else:
                 raise BadRequestError("chat template did not preserve image placeholder position")
+        text_segments.append(cursor_str)
+
+        # Encode non-empty text segments up front so start/end delimiters never duplicate template markers.
+        encoded_segments: list[list[int]] = [
+            list(tokenizer.encode(seg)) if seg else []
+            for seg in text_segments
+        ]
+
+        prompt_ids: list[int] = []
+        for idx, (cnt, is_exact, (w, h, rgb), grid) in enumerate(decoded_images):
+            if encoded_segments[idx]:
+                prompt_ids.extend(encoded_segments[idx])
+            if vision_spec.image_start is not None:
+                if not prompt_ids or prompt_ids[-1] != vision_spec.image_start:
+                    prompt_ids.append(vision_spec.image_start)
             start_pos = len(prompt_ids)
-            span_len = max(1, int(cnt))
-            prompt_ids.extend([pad_tid] * span_len)
+            if vision_spec.image_break is not None and grid is not None and grid[1] > 1:
+                nx, ny = grid
+                for ry in range(ny):
+                    prompt_ids.extend([pad_tid] * nx)
+                    if ry + 1 < ny:
+                        prompt_ids.append(vision_spec.image_break)
+                span_len = ny * (nx + 1) - 1
+            else:
+                span_len = max(1, int(cnt))
+                prompt_ids.extend([pad_tid] * span_len)
+            if vision_spec.image_end is not None:
+                next_seg_ids = encoded_segments[idx + 1]
+                if not (next_seg_ids and next_seg_ids[0] == vision_spec.image_end):
+                    prompt_ids.append(vision_spec.image_end)
             mmi_pics.append((start_pos, w, h, rgb))
-            total_vision_tokens += int(cnt)
+            total_vision_tokens += span_len
             vision_exact = vision_exact and is_exact
-            image_counts.append(
-                {
-                    "start_pos": start_pos,
-                    "span_tokens": span_len,
-                    "width": w,
-                    "height": h,
-                    "tokens": int(cnt),
-                    "exact": bool(is_exact),
-                    "approximate": not bool(is_exact),
-                    "mode": "exact" if is_exact else "approximate",
-                }
-            )
-        if cursor_str:
-            prompt_ids.extend(tokenizer.encode(cursor_str))
+            img_entry: dict[str, Any] = {
+                "start_pos": start_pos,
+                "span_tokens": span_len,
+                "rows": int(cnt),
+                "width": w,
+                "height": h,
+                "tokens": span_len,
+                "exact": bool(is_exact),
+                "approximate": not bool(is_exact),
+                "mode": "exact" if is_exact else "approximate",
+            }
+            if grid is not None:
+                img_entry["grid"] = [grid[0], grid[1]]
+            image_counts.append(img_entry)
+        if encoded_segments[-1]:
+            prompt_ids.extend(encoded_segments[-1])
 
         return prompt_ids, mmi_pics, image_counts, total_vision_tokens, vision_exact
 
     def _count_prompt_and_vision_tokens(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Shared token + vision image token accounting explicitly reporting exact vs approximate counts (A25 / #2322)."""
+        snapshot = self.server.snapshot_current_runtime()
+        _eng, tokenizer, dialect, _renderer, _mid = snapshot
         messages = body.get("messages")
         tools = body.get("tools") if isinstance(body.get("tools"), list) else None
         text_input = body.get("content", body.get("prompt", body.get("text")))
@@ -5493,7 +5803,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 enable_thinking = tval
             elif isinstance(tval, Mapping):
                 enable_thinking = tval.get("type") == "enabled"
-        effort_tok = _parse_reasoning_effort_field(body, dialect=self.server.dialect)
+        effort_tok = _parse_reasoning_effort_field(body, dialect=dialect)
         if isinstance(messages, list):
             prompt_ids, _mmi, image_counts, vision_tokens, vision_exact = self._prepare_multimodal_prompt(
                 messages,
@@ -5501,6 +5811,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 tools=tools,
                 enable_thinking=enable_thinking,
                 reasoning_effort=effort_tok,
+                snapshot=snapshot,
             )
             text_tokens = max(0, len(prompt_ids) - vision_tokens)
             is_all_exact = (not image_counts) or bool(vision_exact)
@@ -5517,7 +5828,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 "mode": "exact" if is_all_exact else "approximate",
             }
         if isinstance(text_input, str):
-            token_ids = list(self.server.tokenizer.encode(text_input))
+            token_ids = list(tokenizer.encode(text_input))
             return {
                 "tokens": token_ids,
                 "count": len(token_ids),
@@ -5536,6 +5847,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_json_body()
             res = self._count_prompt_and_vision_tokens(body)
+        except EngineError as exc:
+            self._send_openai_error(503, self._safe_engine_error_message(exc), "server_error", code=self._safe_engine_error_code(exc))
+            return
         except (ValueError, BadRequestError) as exc:
             self._send_openai_error(400, str(exc))
             return
@@ -5558,6 +5872,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_json_body()
             res = self._count_prompt_and_vision_tokens(body)
+        except EngineError as exc:
+            self._send_openai_error(503, self._safe_engine_error_message(exc), "server_error", code=self._safe_engine_error_code(exc))
+            return
         except (ValueError, BadRequestError) as exc:
             self._send_openai_error(400, str(exc))
             return
@@ -5590,7 +5907,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         try:
             snapshot = self.server.acquire_runtime_snapshot(body.get("model"))
         except EngineError as exc:
-            self._send_openai_error(503, self._safe_engine_error_message(exc), "server_error")
+            self._send_openai_error(503, self._safe_engine_error_message(exc), "server_error", code=self._safe_engine_error_code(exc))
             return
         except BadRequestError as exc:
             self._send_openai_error(400, str(exc))
@@ -5622,26 +5939,94 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             self._send_openai_error(400, "'input' is required")
             return
 
+        shared_defaults = self._get_shared_defaults()
         try:
-            max_new = _parse_int_field(body, "max_output_tokens", default=cfg.default_max_tokens, min_val=1)
-            assert max_new is not None
-            temperature = _parse_float_field(body, "temperature", default=0.0, min_val=0.0)
+            explicit_max_new = _parse_int_field(body, "max_output_tokens", default=None, min_val=1)
+            configured_max_new = self._resolve_configured_max_tokens(explicit_max_new)
+            default_temp = shared_defaults.get("temperature")
+            temperature = _parse_float_field(
+                body,
+                "temperature",
+                default=float(default_temp) if isinstance(default_temp, (int, float)) and not isinstance(default_temp, bool) else 0.0,
+                min_val=0.0,
+            )
             assert temperature is not None
-            top_p = _parse_float_field(body, "top_p", default=None, exclusive_min=0.0, max_val=1.0)
+            top_p = _parse_float_field(
+                body,
+                "top_p",
+                default=float(shared_defaults["top_p"]) if isinstance(shared_defaults.get("top_p"), (int, float)) and not isinstance(shared_defaults.get("top_p"), bool) else None,
+                exclusive_min=0.0,
+                max_val=1.0,
+            )
+            top_k = _parse_int_field(
+                body,
+                "top_k",
+                default=int(shared_defaults["top_k"]) if isinstance(shared_defaults.get("top_k"), int) and not isinstance(shared_defaults.get("top_k"), bool) else None,
+                min_val=0,
+            )
+            min_p = _parse_float_field(
+                body,
+                "min_p",
+                default=float(shared_defaults["min_p"]) if isinstance(shared_defaults.get("min_p"), (int, float)) and not isinstance(shared_defaults.get("min_p"), bool) else None,
+                min_val=0.0,
+                max_val=1.0,
+            )
+            seed = _parse_int_field(
+                body,
+                "seed",
+                default=int(shared_defaults["seed"]) if isinstance(shared_defaults.get("seed"), int) and not isinstance(shared_defaults.get("seed"), bool) else None,
+            )
+            shared_rep = shared_defaults.get("repetition_penalty", shared_defaults.get("repeat_penalty"))
+            penalty_repeat = _parse_float_field(
+                body,
+                "repetition_penalty",
+                default=float(shared_rep) if isinstance(shared_rep, (int, float)) and not isinstance(shared_rep, bool) and float(shared_rep) > 0 else None,
+                exclusive_min=0.0,
+            )
+            penalty_freq = _parse_float_field(
+                body,
+                "frequency_penalty",
+                default=float(shared_defaults["frequency_penalty"]) if isinstance(shared_defaults.get("frequency_penalty"), (int, float)) and not isinstance(shared_defaults.get("frequency_penalty"), bool) else None,
+                min_val=-2.0,
+                max_val=2.0,
+            )
+            penalty_present = _parse_float_field(
+                body,
+                "presence_penalty",
+                default=float(shared_defaults["presence_penalty"]) if isinstance(shared_defaults.get("presence_penalty"), (int, float)) and not isinstance(shared_defaults.get("presence_penalty"), bool) else None,
+                min_val=-2.0,
+                max_val=2.0,
+            )
+            resp_reasoning_effort = _parse_reasoning_effort_field(body, dialect=snapshot[2])
+            if resp_reasoning_effort is None and isinstance(shared_defaults.get("reasoning_effort"), str):
+                resp_reasoning_effort = _parse_reasoning_effort_field(
+                    {"reasoning_effort": shared_defaults["reasoning_effort"]},
+                    dialect=snapshot[2],
+                )
+            resp_in_thinking = bool(
+                resp_reasoning_effort and resp_reasoning_effort not in ("none", "off", "disabled", "no_think", "false")
+            )
             prompt_ids, resp_pics, _img_counts, _vtok, _vexact = self._prepare_multimodal_prompt(
                 messages,
                 add_generation_prompt=True,
+                enable_thinking=resp_in_thinking if resp_reasoning_effort is not None else None,
+                reasoning_effort=resp_reasoning_effort,
                 snapshot=snapshot,
             )
+        except EngineError as exc:
+            self._send_openai_error(503, self._safe_engine_error_message(exc), "server_error", code=self._safe_engine_error_code(exc))
+            return
         except (BadRequestError, ValueError) as exc:
             self._send_openai_error(400, str(exc))
             return
 
+        max_new, tracker_max_tokens = self._resolve_max_new(configured_max_new, len(prompt_ids), snapshot)
         resp_id = f"resp_{uuid.uuid4().hex[:16]}"
         item_id = f"msg_{uuid.uuid4().hex[:12]}"
         created = int(time.time())
 
         def _run_resp_gen(**kw: Any) -> GenerationOutcome:
+            kw.setdefault("tracker_max_tokens", tracker_max_tokens)
             if resp_pics:
                 with stage_mmi1_temp_file(resp_pics) as staged:
                     return self._run_generation(prompt_ids=prompt_ids, pictures_path=staged.wire_path, snapshot=snapshot, **kw)
@@ -5653,20 +6038,20 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     max_new=max_new,
                     temperature=temperature,
                     top_p=top_p,
-                    top_k=None,
-                    min_p=None,
-                    seed=None,
-                    penalty_repeat=None,
-                    penalty_freq=None,
-                    penalty_present=None,
+                    top_k=top_k,
+                    min_p=min_p,
+                    seed=seed,
+                    penalty_repeat=penalty_repeat,
+                    penalty_freq=penalty_freq,
+                    penalty_present=penalty_present,
                     penalty_last_n=None,
                     stop_sequences=[],
                     use_loop_guard=bool(body.get("loop_guard", cfg.enable_loop_guard)),
-                    in_thinking=False,
+                    in_thinking=resp_in_thinking,
                     think_budget=None,
                 )
             except EngineError as exc:
-                self._send_openai_error(503, self._safe_engine_error_message(exc), "server_error")
+                self._send_openai_error(503, self._safe_engine_error_message(exc), "server_error", code=self._safe_engine_error_code(exc))
                 return
             cached, cache_write = _usage_cache_fields(outcome.prompt_tokens, outcome.done_stats)
             self._send_json(
@@ -5716,16 +6101,16 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 max_new=max_new,
                 temperature=temperature,
                 top_p=top_p,
-                top_k=None,
-                min_p=None,
-                seed=None,
-                penalty_repeat=None,
-                penalty_freq=None,
-                penalty_present=None,
+                top_k=top_k,
+                min_p=min_p,
+                seed=seed,
+                penalty_repeat=penalty_repeat,
+                penalty_freq=penalty_freq,
+                penalty_present=penalty_present,
                 penalty_last_n=None,
                 stop_sequences=[],
                 use_loop_guard=bool(body.get("loop_guard", cfg.enable_loop_guard)),
-                in_thinking=False,
+                in_thinking=resp_in_thinking,
                 think_budget=None,
                 on_delta=_emit_resp_delta,
             )
@@ -5757,18 +6142,30 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             self._end_chunked()
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
-        except EngineError:
+        except EngineError as exc:
             try:
-                self._write_sse_event("error", {"type": "error", "code": "engine_error", "message": "engine error during generation"})
+                err_code, err_msg = self._classify_engine_error(exc)
+                self._write_sse_event("error", {"type": "error", "code": "engine_error", "reason": err_code, "message": err_msg})
                 self._end_chunked()
             except OSError:
                 self.close_connection = True
 
     def _handle_metrics(self) -> None:
+        from .web_api import monitor_readings
+
+        qs = parse_qs(urlsplit(self.path).query)
+        want_all = (qs.get("requests") or [""])[0].strip().lower() == "all"
         raw_snap = self.server.engine.health()
-        monitor = self.server.live_tracker.snapshot()
+        monitor = self.server.live_tracker.snapshot(include_all=want_all)
+        savings = self.server.savings_tracker.savings_snapshot()
+        rl_state = self.server.get_reload_state()
         snap = {
-            "status": str(raw_snap.get("status") or ("ok" if raw_snap.get("running") else "stopped")),
+            **monitor_readings(raw_snap, self.server.config.model_id),
+            "status": (
+                "reloading"
+                if (rl_state and rl_state.get("state") in ("waiting", "running"))
+                else str(raw_snap.get("status") or ("ok" if raw_snap.get("running") else "stopped"))
+            ),
             "running": bool(raw_snap.get("running")),
             "max_context": raw_snap.get("max_context"),
             "parallel": raw_snap.get("parallel"),
@@ -5777,12 +6174,15 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             "engine": "maya-core",
             "live": monitor["live"],
             "requests": monitor["requests"],
+            "requests_kept": monitor["requests_kept"],
             "totals": monitor["totals"],
+            "loop_guard": self.server.get_loop_guard_stats(),
             "prefill_peak": self.server.savings_tracker.prefill_peak_tps,
             "decode_peak": self.server.savings_tracker.decode_peak_tps,
             "nvme_temps": probe_nvme_temps(),
-            "savings": {"total_usd": self.server.savings_tracker.savings_snapshot()["total_usd"]},
+            "savings": {"total_usd": savings["total_usd"], "usd": savings["total_usd"], "priced": True},
             "load": self._safe_supervisor_public_status(),
+            "reload": rl_state,
         }
         self._send_json(200, snap)
 
@@ -5793,23 +6193,34 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         sup = self.server.supervisor.status()
         running = bool(raw_snap.get("running"))
         model_loaded = bool(sup.loaded and running)
+        rl_state = self.server.get_reload_state()
+        reloading = bool(rl_state and rl_state.get("state") in ("waiting", "running"))
         is_ok = running or (sup.lazy_load and sup.phase == "unloaded")
         # Public /health exposes ONLY minimal readiness + non-secret semver version + optional authenticated instance/release challenge (P1-06 / P0-08).
         from .. import __version__ as _app_ver
 
         snap: dict[str, Any] = {
             "service": "maya",
-            "version": str(self.server.config.maya_version or _app_ver or "2.0.1"),
-            "status": "ok" if is_ok else str(raw_snap.get("status") or "stopped"),
+            "version": str(self.server.config.maya_version or _app_ver or "2.0.4"),
+            "status": "reloading" if reloading else ("ok" if is_ok else str(raw_snap.get("status") or "stopped")),
             "running": running,
             "ui_ready": bool(self.server.ui_ready),
             "loaded": bool(sup.loaded),
             "model_loaded": model_loaded,
             "mcp_tools": bool(self.server.mcp_manager.has_tools()),
         }
+        if self._request_session_owner() is not None or (self.server.config.api_key and self._is_authorized()):
+            snap["ablate"] = ablation_status(raw_snap)
+            if rl_state is not None:
+                snap["reload"] = {
+                    "state": rl_state.get("state"),
+                    "to": rl_state.get("to"),
+                    "error": rl_state.get("error"),
+                }
         expected_inst_tok = self.server.config.instance_token
         extra_rel: str | None = None
-        if expected_inst_tok and self._is_loopback_client() and self._is_valid_host_header():
+        raw_host_health = (self.headers.get("Host") or "").strip().lower()
+        if expected_inst_tok and self._is_loopback_client() and raw_host_health in self._allowed_hosts():
             # P0-08: NEVER accept or echo instance_token over the wire; respond ONLY to a local challenge with an HMAC proof!
             chal = (self.headers.get("X-Maya-Instance-Challenge") or "").strip()
             if chal and len(chal) <= 128:
@@ -5924,11 +6335,73 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
 
     # -- Generation driver shared by OpenAI & Anthropic ---------------------
 
+    def _get_shared_defaults(self) -> Mapping[str, Any]:
+        """Return active shared API defaults when 'Share with other apps' is enabled."""
+        try:
+            shared = self.server.models_controller.get_shared_settings()
+        except Exception:
+            return {}
+        if isinstance(shared, Mapping) and shared.get("shared"):
+            defaults = shared.get("defaults")
+            if isinstance(defaults, Mapping):
+                return defaults
+        return {}
+
+    def _resolve_configured_max_tokens(self, explicit_max_new: int | None) -> int | None:
+        """Resolve explicit, server-configured, or shared default max_tokens (None = open-ended)."""
+        if explicit_max_new is not None:
+            return int(explicit_max_new)
+        cfg_default = self.server.config.default_max_tokens
+        if cfg_default is not None:
+            return int(cfg_default)
+        shared = self.server.models_controller.get_shared_settings()
+        if isinstance(shared, Mapping) and shared.get("shared"):
+            defaults = shared.get("defaults")
+            if isinstance(defaults, Mapping):
+                shared_mt = defaults.get("max_tokens")
+                if isinstance(shared_mt, int) and not isinstance(shared_mt, bool) and shared_mt > 0:
+                    return int(shared_mt)
+        return None
+
+    def _resolve_effective_context(self, snapshot: Any = None) -> int:
+        """Resolve active context size: engine.max_context > active_spec > explicit CLI > 32768."""
+        engine = snapshot[0] if snapshot is not None else self.server.engine
+        eng_ctx = int(getattr(engine, "max_context", 0) or 0)
+        if eng_ctx > 0:
+            return eng_ctx
+        spec_ctx = int(getattr(self.server.supervisor.active_spec, "max_context", 0) or 0)
+        if spec_ctx > 0:
+            return spec_ctx
+        cli_ctx = self.server._explicit_cli_context
+        if cli_ctx is not None and int(cli_ctx) > 0:
+            return int(cli_ctx)
+        return 32768
+
+    def _resolve_max_new(
+        self,
+        configured_max_new: int | None,
+        prompt_len: int,
+        snapshot: Any = None,
+    ) -> tuple[int, int]:
+        """Return (engine_max_new, tracker_max_tokens) for a generation pass.
+
+        When max_tokens is omitted, fill remaining context room ``eff_ctx - 8 - prompt_len``
+        (matching ``maya-core/q4_serve.cpp``) and report ``0`` to the live tracker so Monitor
+        shows open-ended progress instead of a fake percentage.
+        """
+        if configured_max_new is not None:
+            val = max(1, int(configured_max_new))
+            return val, val
+        eff_ctx = self._resolve_effective_context(snapshot)
+        room = eff_ctx - 8 - int(prompt_len)
+        return max(1, room), 0
+
     def _run_generation(
         self,
         *,
         prompt_ids: list[int],
         max_new: int,
+        tracker_max_tokens: int | None = None,
         temperature: float,
         top_p: float | None,
         top_k: int | None,
@@ -5942,6 +6415,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         use_loop_guard: bool,
         in_thinking: bool,
         think_budget: int | None,
+        ablate: bool | None = None,
         tools: Sequence[Mapping[str, Any]] | None = None,
         id_slot: int | None = None,
         logprobs: int | None = None,
@@ -5987,21 +6461,22 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                             engine = self.server.engine
                             dialect = self.server.dialect
                         else:
-                            raise EngineError("model changed before request admission; retry")
+                            raise EngineModelTransitionError("model changed before request admission; retry")
                 else:
                     engine = self.server.engine
                     tokenizer = self.server.tokenizer
                     dialect = self.server.dialect
                     snap_model_id = self.server.config.model_id
                 if self.server.supervisor.admissions_frozen or not self.server.supervisor.admission_gate.try_admit():
-                    raise EngineError("model transition in progress; retry shortly")
+                    raise EngineModelTransitionError("model transition in progress; retry shortly")
                 admitted = True
                 remaining_new = max(1, int(max_new))
                 currently_thinking = in_thinking
+                eff_tracker_max = remaining_new if tracker_max_tokens is None else max(0, int(tracker_max_tokens))
                 live_req_id = tracker.begin_request(
                     req_id=monitor_id,
                     prompt_tokens=len(prompt_ids),
-                    max_tokens=remaining_new,
+                    max_tokens=eff_tracker_max,
                     phase="thinking" if currently_thinking else "answering",
                 )
             if self.server.log_callback is not None:
@@ -6133,6 +6608,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
 
                 req = GenerationRequest(
                     prompt_ids=current_prompt,
+                    extra_params={"ablate": int(ablate)} if ablate is not None else {},
                     max_new=remaining_new,
                     temperature=temperature,
                     top_p=top_p,
@@ -6150,7 +6626,13 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     id_slot=id_slot,
                     keep=keep,
                 )
-                handle: SlotHandle = engine.generate(req, slot_timeout=self.server.config.request_timeout)
+                try:
+                    handle: SlotHandle = engine.generate(req, slot_timeout=self.server.config.slot_timeout)
+                except TimeoutError as exc:
+                    finish_reason = "error"
+                    raise EngineBusyError("timed out waiting for a free slot") from exc
+                if isinstance(handle, SlotHandle):
+                    handle.first_progress_timeout = self.server.config.first_progress_timeout
                 if on_handle is not None:
                     on_handle(handle)
                 if cancel_event is not None and cancel_event.is_set():
@@ -6158,6 +6640,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 tracker.set_slot(live_req_id, rid=handle.rid, slot_id=handle.slot_id)
                 need_restart_segment = False
                 stop_requested = False
+                saw_err = False
                 seg_tok_events = 0
                 seg_done: DoneStats | None = None
 
@@ -6166,9 +6649,10 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                         if ev.kind == "crash":
                             if ev.crash is not None:
                                 raise EngineCrashError(ev.crash)
-                            raise EngineError(ev.error or "engine crashed")
+                            raise EngineError(ev.error or "engine crashed", reason_code="engine_child_exit")
                         if ev.kind == "err":
-                            raise EngineError(ev.error or "engine returned ERR")
+                            saw_err = True
+                            raise EngineRefusalError(ev.error or "engine returned ERR")
                         if ev.kind == "lp" and ev.token_id is not None and ev.logprob is not None:
                             tok_str = tokenizer.decode_token(int(ev.token_id))
                             top_list: list[dict[str, Any]] = []
@@ -6282,6 +6766,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                             continue
 
                         if res.action is not None:
+                            self.server.record_loop_guard_action(res.action.kind)
                             if res.action.kind == ACTION_PENALTY and res.action.penalty is not None:
                                 cur_penalty_repeat = res.action.penalty.penalty_repeat
                                 cur_penalty_last_n = res.action.penalty.penalty_last_n
@@ -6304,12 +6789,21 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                                 finish_reason = "stop"
                                 stop_requested = True
                                 handle.stop()
+                except TimeoutError as exc:
+                    # A socket or callback may also time out inside the loop.
+                    if not isinstance(handle, SlotHandle) or not handle.cancelled.is_set():
+                        handle.stop()
+                    stop_requested = True
+                    finish_reason = "error"
+                    total_completion_tokens += seg_tok_events
+                    raise EngineInactivityTimeoutError("generation timed out") from exc
                 except (BrokenPipeError, ConnectionResetError):
                     handle.stop()
+                    stop_requested = True
                     raise
                 finally:
-                    if not handle.finished.is_set() and stop_requested:
-                        # Wait briefly for the cancelled slot's DONE so the slot is freed cleanly.
+                    if not handle.finished.is_set() and (stop_requested or saw_err):
+                        # Wait briefly for terminal DONE/EOF without ever reusing an unretired slot.
                         handle.finished.wait(timeout=2.0)
 
                 # Sum completion tokens accurately across continuation segments & EOS.
@@ -6385,6 +6879,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 prompt_tokens=len(prompt_ids),
                 completion_tokens=total_completion_tokens,
                 cached_tokens=cached_tok,
+                source="web" if self.headers.get("X-Maya-Requested-With") == "MayaUI" else "api",
                 reasoning_tokens=reasoning_tokens,
                 prompt_ms=sum_done_prompt_ms,
                 decode_ms=sum_done_decode_ms,
@@ -6436,7 +6931,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         try:
             snapshot = self.server.acquire_runtime_snapshot(body.get("model"))
         except EngineError as exc:
-            self._send_openai_error(503, self._safe_engine_error_message(exc), "server_error")
+            self._send_openai_error(503, self._safe_engine_error_message(exc), "server_error", code=self._safe_engine_error_code(exc))
             return
         except BadRequestError as exc:
             self._send_openai_error(400, str(exc))
@@ -6452,26 +6947,86 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             self._send_openai_error(400, "multiple choices (n > 1) is not supported")
             return
 
+        shared_defaults = self._get_shared_defaults()
         try:
             max_key = "max_completion_tokens" if "max_completion_tokens" in body and body["max_completion_tokens"] is not None else "max_tokens"
-            max_new = _parse_int_field(body, max_key, default=cfg.default_max_tokens, min_val=1)
-            assert max_new is not None
-            temperature = _parse_float_field(body, "temperature", default=0.0, min_val=0.0)
+            explicit_max_new = _parse_int_field(body, max_key, default=None, min_val=1)
+            configured_max_new = self._resolve_configured_max_tokens(explicit_max_new)
+            default_temp = shared_defaults.get("temperature")
+            temperature = _parse_float_field(
+                body,
+                "temperature",
+                default=float(default_temp) if isinstance(default_temp, (int, float)) and not isinstance(default_temp, bool) else 0.0,
+                min_val=0.0,
+            )
             assert temperature is not None
-            top_p = _parse_float_field(body, "top_p", default=None, exclusive_min=0.0, max_val=1.0)
-            top_k = _parse_int_field(body, "top_k", default=None, min_val=0)
-            min_p = _parse_float_field(body, "min_p", default=None, min_val=0.0, max_val=1.0)
-            seed = _parse_int_field(body, "seed", default=None)
-            penalty_repeat = _parse_float_field(body, "repetition_penalty", default=None, exclusive_min=0.0)
-            penalty_freq = _parse_float_field(body, "frequency_penalty", default=None, min_val=-2.0, max_val=2.0)
-            penalty_present = _parse_float_field(body, "presence_penalty", default=None, min_val=-2.0, max_val=2.0)
+            top_p = _parse_float_field(
+                body,
+                "top_p",
+                default=float(shared_defaults["top_p"]) if isinstance(shared_defaults.get("top_p"), (int, float)) and not isinstance(shared_defaults.get("top_p"), bool) else None,
+                exclusive_min=0.0,
+                max_val=1.0,
+            )
+            top_k = _parse_int_field(
+                body,
+                "top_k",
+                default=int(shared_defaults["top_k"]) if isinstance(shared_defaults.get("top_k"), int) and not isinstance(shared_defaults.get("top_k"), bool) else None,
+                min_val=0,
+            )
+            min_p = _parse_float_field(
+                body,
+                "min_p",
+                default=float(shared_defaults["min_p"]) if isinstance(shared_defaults.get("min_p"), (int, float)) and not isinstance(shared_defaults.get("min_p"), bool) else None,
+                min_val=0.0,
+                max_val=1.0,
+            )
+            seed = _parse_int_field(
+                body,
+                "seed",
+                default=int(shared_defaults["seed"]) if isinstance(shared_defaults.get("seed"), int) and not isinstance(shared_defaults.get("seed"), bool) else None,
+            )
+            shared_rep = shared_defaults.get("repetition_penalty", shared_defaults.get("repeat_penalty"))
+            rep_key = "repetition_penalty" if "repetition_penalty" in body else ("repeat_penalty" if "repeat_penalty" in body else "repetition_penalty")
+            penalty_repeat = _parse_float_field(
+                body,
+                rep_key,
+                default=float(shared_rep) if isinstance(shared_rep, (int, float)) and not isinstance(shared_rep, bool) and float(shared_rep) > 0 else None,
+                exclusive_min=0.0,
+            )
+            penalty_freq = _parse_float_field(
+                body,
+                "frequency_penalty",
+                default=float(shared_defaults["frequency_penalty"]) if isinstance(shared_defaults.get("frequency_penalty"), (int, float)) and not isinstance(shared_defaults.get("frequency_penalty"), bool) else None,
+                min_val=-2.0,
+                max_val=2.0,
+            )
+            penalty_present = _parse_float_field(
+                body,
+                "presence_penalty",
+                default=float(shared_defaults["presence_penalty"]) if isinstance(shared_defaults.get("presence_penalty"), (int, float)) and not isinstance(shared_defaults.get("presence_penalty"), bool) else None,
+                min_val=-2.0,
+                max_val=2.0,
+            )
             penalty_last_n = _parse_int_field(body, "penalty_last_n", default=None, min_val=0)
             stop_sequences = _parse_stop_sequences(body.get("stop"), "stop")
 
             enable_thinking = body.get("enable_thinking")
             if enable_thinking is not None and not isinstance(enable_thinking, bool):
                 raise BadRequestError("'enable_thinking' must be a boolean")
+            ablate = body.get("ablate")
+            if ablate is not None and not isinstance(ablate, bool):
+                raise BadRequestError("'ablate' must be a boolean")
             reasoning_effort_val = _parse_reasoning_effort_field(body, dialect=snapshot[2])
+            if (
+                reasoning_effort_val is None
+                and enable_thinking is None
+                and not isinstance(body.get("thinking"), Mapping)
+                and isinstance(shared_defaults.get("reasoning_effort"), str)
+            ):
+                reasoning_effort_val = _parse_reasoning_effort_field(
+                    {"reasoning_effort": shared_defaults["reasoning_effort"]},
+                    dialect=snapshot[2],
+                )
             in_thinking = bool(enable_thinking) if enable_thinking is not None else False
             if enable_thinking is None and reasoning_effort_val is not None:
                 if reasoning_effort_val in ("none", "off", "disabled", "no_think", "false"):
@@ -6497,11 +7052,16 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
 
             answer_reserve = _parse_int_field(body, "answer_reserve", default=0, min_val=0)
             assert answer_reserve is not None
+            budget_ref_max = (
+                configured_max_new
+                if configured_max_new is not None
+                else max(1, self._resolve_effective_context(snapshot) - 8)
+            )
             in_thinking, think_budget = _apply_budget_and_reserve(
                 in_thinking=in_thinking,
                 raw_budget=raw_budget,
                 answer_reserve=answer_reserve,
-                max_new=max_new,
+                max_new=budget_ref_max,
             )
         except BadRequestError as exc:
             self._send_openai_error(400, str(exc))
@@ -6526,8 +7086,17 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 self._send_openai_error(400, "'keep' must be boolean or 0/1")
                 return
 
-        if think_budget is None and self.server._thinking_budget_default is not None and in_thinking:
-            think_budget = self.server._thinking_budget_default
+        maya_resume = bool(body.get("maya_resume", False))
+        maya_level_default = bool(body.get("maya_level_default", False))
+        if think_budget is None and in_thinking:
+            saved_tb = self.server._thinking_budget_default
+            if saved_tb is not None and saved_tb > 0:
+                think_budget = saved_tb
+            elif saved_tb is None:
+                max_lvl = self._thinking_budget_max_level()
+                if max_lvl is not None and reasoning_effort_val in ("max", "xhigh", "maximum"):
+                    # GLM-5.3 default-Max cap when user left Max at default vs explicitly picked Max.
+                    think_budget = 16384 if maya_level_default else max_lvl
 
         use_loop_guard = bool(body.get("loop_guard", cfg.enable_loop_guard))
         maya_mcp_flag = body.get("maya_mcp")
@@ -6542,8 +7111,6 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             and (maya_mcp_flag is not False)
             and mcp_policy_ok
         )
-        maya_resume = bool(body.get("maya_resume", False))
-        _maya_level_default = bool(body.get("maya_level_default", False))
         client_tools = body.get("tools") if isinstance(body.get("tools"), list) else None
         if allow_server_mcp:
             merged_tools, raw_offered_server_tools = self.server.mcp_manager.merge_tools_with_ownership(client_tools)
@@ -6563,6 +7130,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         if use_loop_guard:
             tool_loop = detect_tool_loop(messages)
             if tool_loop.detected:
+                self.server.record_loop_guard_tool_repeat()
                 render_messages = _inject_tool_loop_note(messages, tool_loop.note)
 
         raw_slot = body.get("id_slot", body.get("slot"))
@@ -6600,6 +7168,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             prompt_ids, mmi_pictures = _prepare_prompt_and_pictures(render_messages)
         except TemplateRenderError as exc:
             self._send_openai_error(400, str(exc))
+            return
+        except EngineError as exc:
+            self._send_openai_error(503, self._safe_engine_error_message(exc), "server_error", code=self._safe_engine_error_code(exc))
             return
         except (BadRequestError, ValueError) as exc:
             self._send_openai_error(400, f"invalid prompt image: {exc}")
@@ -6684,6 +7255,19 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             **kwargs: Any,
         ) -> GenerationOutcome:
             nonlocal monitor_id
+            round_max_new, tracker_max_tokens = self._resolve_max_new(configured_max_new, len(pids), snapshot)
+            kwargs["max_new"] = round_max_new
+            kwargs["tracker_max_tokens"] = tracker_max_tokens
+            if configured_max_new is None and answer_reserve > 0 and kwargs.get("in_thinking"):
+                r_in_think, r_budget = _apply_budget_and_reserve(
+                    in_thinking=True,
+                    raw_budget=kwargs.get("think_budget"),
+                    answer_reserve=answer_reserve,
+                    max_new=round_max_new,
+                )
+                kwargs["in_thinking"] = r_in_think
+                kwargs["think_budget"] = r_budget
+            kwargs["ablate"] = ablate
             if stream and maya_resume:
                 # Each generation (including a tool follow-up) has its own
                 # monitor row. Keep the same ID in live and replayed chunks.
@@ -6693,6 +7277,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 with stage_mmi1_temp_file(pics) as staged:
                     return self._run_generation(prompt_ids=pids, pictures_path=staged.wire_path, snapshot=snapshot, **kwargs)
             return self._run_generation(prompt_ids=pids, snapshot=snapshot, **kwargs)
+
+        max_new = 0  # resolved per round inside _run_with_vision
 
         if not stream:
             try:
@@ -6734,7 +7320,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     eff_tc_mode, eff_tc_name = _effective_tool_choice(
                         forced_server_satisfied=forced_server_satisfied
                     )
-                    _apply_tool_choice_filter(outcome, eff_tc_mode, eff_tc_name)
+                    _apply_tool_choice_filter(outcome, eff_tc_mode, eff_tc_name, tools)
                     if not (allow_server_mcp and outcome.tool_calls):
                         break
                     srv_calls, cli_calls = mcp_mgr.partition_tool_calls(
@@ -6814,7 +7400,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                         eff_tc_mode, eff_tc_name = _effective_tool_choice(
                             forced_server_satisfied=forced_server_satisfied
                         )
-                        _apply_tool_choice_filter(final_out, eff_tc_mode, eff_tc_name)
+                        _apply_tool_choice_filter(final_out, eff_tc_mode, eff_tc_name, tools)
                         outcome = final_out
                         break
                     next_tools = merged_tools if forced_server_satisfied else tools
@@ -6823,7 +7409,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 _strip_server_calls_for_exit(outcome, mcp_mgr_ref=mcp_mgr, hit_limit=hit_mcp_limit)
                 outcome.mcp_results = all_mcp_results
             except EngineError as exc:
-                self._send_openai_error(503, self._safe_engine_error_message(exc), "server_error")
+                self._send_openai_error(503, self._safe_engine_error_message(exc), "server_error", code=self._safe_engine_error_code(exc))
                 return
 
             oai_finish = _oai_finish_reason(outcome)
@@ -7008,7 +7594,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                         eff_tc_mode_r, eff_tc_name_r = _effective_tool_choice(
                             forced_server_satisfied=forced_server_satisfied_r
                         )
-                        _apply_tool_choice_filter(outcome, eff_tc_mode_r, eff_tc_name_r)
+                        _apply_tool_choice_filter(outcome, eff_tc_mode_r, eff_tc_name_r, tools)
                         if not (allow_server_mcp and outcome.tool_calls):
                             break
                         srv_calls, cli_calls = mcp_mgr.partition_tool_calls(
@@ -7020,13 +7606,30 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                             break
                         if calls_budget <= 0 or bytes_budget <= 0:
                             hit_mcp_limit_r = True
+                            job.append({"id": cmpl_id, "maya_mcp": {"phase": "limit", "event": "limit", "round": round_idx + 1, "max_rounds": rounds}})
                             outcome.tool_calls = cli_calls
                             break
                         if job.cancel_event.is_set():
                             outcome.tool_calls = cli_calls
                             break
+                        mcp_specs_r = getattr(mcp_mgr, "_specs", {}) or {}
                         for tc in srv_calls:
-                            job.append({"id": cmpl_id, "maya_mcp": {"phase": "call", "id": tc.id, "name": tc.name, "arguments": tc.arguments}})
+                            sp_r = mcp_specs_r.get(tc.name)
+                            srv_n = sp_r.server if sp_r is not None else ""
+                            tool_n = sp_r.name if sp_r is not None else tc.name
+                            job.append({
+                                "id": cmpl_id,
+                                "maya_mcp": {
+                                    "phase": "call",
+                                    "event": "call",
+                                    "round": round_idx + 1,
+                                    "server": srv_n,
+                                    "tool": tool_n,
+                                    "id": tc.id,
+                                    "name": tc.name,
+                                    "arguments": tc.arguments,
+                                },
+                            })
                         if job.cancel_event.is_set():
                             outcome.tool_calls = cli_calls
                             break
@@ -7056,13 +7659,28 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                             }
                         )
                         for r in batch_res:
-                            job.append({"id": cmpl_id, "maya_mcp": {"phase": "result", **r.to_dict()}})
+                            sp_r = mcp_specs_r.get(r.tool_name)
+                            rd = r.to_dict()
+                            res_txt = r.content if r.ok else (r.error or "")
+                            job.append({
+                                "id": cmpl_id,
+                                "maya_mcp": {
+                                    "phase": "result",
+                                    "event": "result",
+                                    "round": round_idx + 1,
+                                    "tool": sp_r.name if sp_r is not None else r.tool_name,
+                                    "chars": len(res_txt),
+                                    "ms": rd.get("duration_ms"),
+                                    **rd,
+                                },
+                            })
                             cur_messages.append(r.to_openai_tool_message())
                         if cli_calls:
                             outcome.tool_calls = cli_calls
                             break
                         if round_idx + 1 >= rounds:
                             hit_mcp_limit_r = True
+                            job.append({"id": cmpl_id, "maya_mcp": {"phase": "limit", "event": "limit", "round": round_idx + 1, "max_rounds": rounds}})
                             if job.cancel_event.is_set():
                                 outcome.tool_calls = []
                                 break
@@ -7097,7 +7715,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                             eff_tc_mode_r, eff_tc_name_r = _effective_tool_choice(
                                 forced_server_satisfied=forced_server_satisfied_r
                             )
-                            _apply_tool_choice_filter(outcome, eff_tc_mode_r, eff_tc_name_r)
+                            _apply_tool_choice_filter(outcome, eff_tc_mode_r, eff_tc_name_r, tools)
                             break
                         next_tools_r = merged_tools if forced_server_satisfied_r else tools
                         cur_pids, cur_pics = _prepare_prompt_and_pictures(cur_messages, tools_override=next_tools_r)
@@ -7141,7 +7759,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                         )
                     job.append("[DONE]")
                 except Exception as exc:
-                    job.append({"error": {"message": self._safe_engine_error_message(exc), "type": "server_error", "code": "engine_error"}})
+                    err_code, err_msg = self._classify_engine_error(exc)
+                    job.append({"error": {"message": err_msg, "type": "server_error", "code": "engine_error", "reason": err_code}})
                     job.append("[DONE]")
                 finally:
                     job.finish()
@@ -7296,7 +7915,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 eff_tc_mode_s, eff_tc_name_s = _effective_tool_choice(
                     forced_server_satisfied=forced_server_satisfied_s
                 )
-                _apply_tool_choice_filter(outcome, eff_tc_mode_s, eff_tc_name_s)
+                _apply_tool_choice_filter(outcome, eff_tc_mode_s, eff_tc_name_s, tools)
                 if not (allow_server_mcp and outcome.tool_calls):
                     break
                 srv_calls_s, cli_calls_s = mcp_mgr_s.partition_tool_calls(
@@ -7308,10 +7927,27 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     break
                 if calls_budget_s <= 0 or bytes_budget_s <= 0:
                     hit_mcp_limit_s = True
+                    self._write_sse_data({"id": cmpl_id, "maya_mcp": {"phase": "limit", "event": "limit", "round": round_idx_s + 1, "max_rounds": rounds_s}})
                     outcome.tool_calls = cli_calls_s
                     break
+                mcp_specs_s = getattr(mcp_mgr_s, "_specs", {}) or {}
                 for tc in srv_calls_s:
-                    self._write_sse_data({"id": cmpl_id, "maya_mcp": {"phase": "call", "id": tc.id, "name": tc.name, "arguments": tc.arguments}})
+                    sp_s = mcp_specs_s.get(tc.name)
+                    srv_n = sp_s.server if sp_s is not None else ""
+                    tool_n = sp_s.name if sp_s is not None else tc.name
+                    self._write_sse_data({
+                        "id": cmpl_id,
+                        "maya_mcp": {
+                            "phase": "call",
+                            "event": "call",
+                            "round": round_idx_s + 1,
+                            "server": srv_n,
+                            "tool": tool_n,
+                            "id": tc.id,
+                            "name": tc.name,
+                            "arguments": tc.arguments,
+                        },
+                    })
                 batch_res_s = mcp_mgr_s.execute_batch(
                     srv_calls_s,
                     allowed_server_tools=offered_server_tools,
@@ -7338,13 +7974,28 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     }
                 )
                 for r in batch_res_s:
-                    self._write_sse_data({"id": cmpl_id, "maya_mcp": {"phase": "result", **r.to_dict()}})
+                    sp_s = mcp_specs_s.get(r.tool_name)
+                    rd = r.to_dict()
+                    res_txt = r.content if r.ok else (r.error or "")
+                    self._write_sse_data({
+                        "id": cmpl_id,
+                        "maya_mcp": {
+                            "phase": "result",
+                            "event": "result",
+                            "round": round_idx_s + 1,
+                            "tool": sp_s.name if sp_s is not None else r.tool_name,
+                            "chars": len(res_txt),
+                            "ms": rd.get("duration_ms"),
+                            **rd,
+                        },
+                    })
                     cur_messages_s.append(r.to_openai_tool_message())
                 if cli_calls_s:
                     outcome.tool_calls = cli_calls_s
                     break
                 if round_idx_s + 1 >= rounds_s:
                     hit_mcp_limit_s = True
+                    self._write_sse_data({"id": cmpl_id, "maya_mcp": {"phase": "limit", "event": "limit", "round": round_idx_s + 1, "max_rounds": rounds_s}})
                     cur_pids_s, cur_pics_s = _prepare_final_answer_prompt(cur_messages_s)
                     outcome = _run_with_vision(
                         cur_pids_s,
@@ -7374,7 +8025,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     eff_tc_mode_s, eff_tc_name_s = _effective_tool_choice(
                         forced_server_satisfied=forced_server_satisfied_s
                     )
-                    _apply_tool_choice_filter(outcome, eff_tc_mode_s, eff_tc_name_s)
+                    _apply_tool_choice_filter(outcome, eff_tc_mode_s, eff_tc_name_s, tools)
                     break
                 next_tools_s = merged_tools if forced_server_satisfied_s else tools
                 cur_pids_s, cur_pics_s = _prepare_prompt_and_pictures(cur_messages_s, tools_override=next_tools_s)
@@ -7420,7 +8071,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
         except EngineError as exc:
             try:
-                self._write_sse_data({"error": {"message": self._safe_engine_error_message(exc), "type": "server_error", "code": "engine_error"}})
+                err_code, err_msg = self._classify_engine_error(exc)
+                self._write_sse_data({"error": {"message": err_msg, "type": "server_error", "code": "engine_error", "reason": err_code}})
                 self._write_sse_data("[DONE]")
                 self._end_chunked()
             except OSError:
@@ -7511,7 +8163,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         try:
             snapshot = self.server.acquire_runtime_snapshot(body.get("model"))
         except EngineError as exc:
-            self._send_anthropic_error(503, self._safe_engine_error_message(exc), "api_error")
+            self._send_anthropic_error(503, self._safe_engine_error_message(exc), "api_error", code=self._safe_engine_error_code(exc))
             return
         except BadRequestError as exc:
             self._send_anthropic_error(400, str(exc))
@@ -7521,17 +8173,70 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         model = snapshot[4]
         stream = bool(body.get("stream", False))
 
+        shared_defaults = self._get_shared_defaults()
         try:
-            max_new = _parse_int_field(body, "max_tokens", default=cfg.default_max_tokens, min_val=1)
-            assert max_new is not None
-            temperature = _parse_float_field(body, "temperature", default=0.0, min_val=0.0)
+            explicit_max_new = _parse_int_field(body, "max_tokens", default=None, min_val=1)
+            configured_max_new = self._resolve_configured_max_tokens(explicit_max_new)
+            default_temp = shared_defaults.get("temperature")
+            temperature = _parse_float_field(
+                body,
+                "temperature",
+                default=float(default_temp) if isinstance(default_temp, (int, float)) and not isinstance(default_temp, bool) else 0.0,
+                min_val=0.0,
+            )
             assert temperature is not None
-            top_p = _parse_float_field(body, "top_p", default=None, exclusive_min=0.0, max_val=1.0)
-            top_k = _parse_int_field(body, "top_k", default=None, min_val=0)
+            top_p = _parse_float_field(
+                body,
+                "top_p",
+                default=float(shared_defaults["top_p"]) if isinstance(shared_defaults.get("top_p"), (int, float)) and not isinstance(shared_defaults.get("top_p"), bool) else None,
+                exclusive_min=0.0,
+                max_val=1.0,
+            )
+            top_k = _parse_int_field(
+                body,
+                "top_k",
+                default=int(shared_defaults["top_k"]) if isinstance(shared_defaults.get("top_k"), int) and not isinstance(shared_defaults.get("top_k"), bool) else None,
+                min_val=0,
+            )
+            min_p = _parse_float_field(
+                body,
+                "min_p",
+                default=float(shared_defaults["min_p"]) if isinstance(shared_defaults.get("min_p"), (int, float)) and not isinstance(shared_defaults.get("min_p"), bool) else None,
+                min_val=0.0,
+                max_val=1.0,
+            )
+            seed = _parse_int_field(
+                body,
+                "seed",
+                default=int(shared_defaults["seed"]) if isinstance(shared_defaults.get("seed"), int) and not isinstance(shared_defaults.get("seed"), bool) else None,
+            )
+            shared_rep = shared_defaults.get("repetition_penalty", shared_defaults.get("repeat_penalty"))
+            rep_key = "repetition_penalty" if "repetition_penalty" in body else ("repeat_penalty" if "repeat_penalty" in body else "repetition_penalty")
+            penalty_repeat = _parse_float_field(
+                body,
+                rep_key,
+                default=float(shared_rep) if isinstance(shared_rep, (int, float)) and not isinstance(shared_rep, bool) and float(shared_rep) > 0 else None,
+                exclusive_min=0.0,
+            )
+            penalty_freq = _parse_float_field(
+                body,
+                "frequency_penalty",
+                default=float(shared_defaults["frequency_penalty"]) if isinstance(shared_defaults.get("frequency_penalty"), (int, float)) and not isinstance(shared_defaults.get("frequency_penalty"), bool) else None,
+                min_val=-2.0,
+                max_val=2.0,
+            )
+            penalty_present = _parse_float_field(
+                body,
+                "presence_penalty",
+                default=float(shared_defaults["presence_penalty"]) if isinstance(shared_defaults.get("presence_penalty"), (int, float)) and not isinstance(shared_defaults.get("presence_penalty"), bool) else None,
+                min_val=-2.0,
+                max_val=2.0,
+            )
             stop_sequences = _parse_stop_sequences(body.get("stop_sequences"), "stop_sequences")
 
             thinking_cfg = body.get("thinking")
             in_thinking = False
+            anth_reasoning_effort: str | None = None
             raw_budget: int | None = None
             if thinking_cfg is not None:
                 if not isinstance(thinking_cfg, Mapping):
@@ -7540,6 +8245,13 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     in_thinking = True
                     if thinking_cfg.get("budget_tokens") is not None:
                         raw_budget = _parse_int_field(thinking_cfg, "budget_tokens", min_val=0)
+            elif isinstance(shared_defaults.get("reasoning_effort"), str):
+                anth_reasoning_effort = _parse_reasoning_effort_field(
+                    {"reasoning_effort": shared_defaults["reasoning_effort"]},
+                    dialect=snapshot[2],
+                )
+                if anth_reasoning_effort and anth_reasoning_effort not in ("none", "off", "disabled", "no_think", "false"):
+                    in_thinking = True
             if body.get("reasoning_budget") is not None:
                 raw_budget = _parse_int_field(body, "reasoning_budget", min_val=0)
                 in_thinking = True
@@ -7549,12 +8261,19 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
 
             answer_reserve = _parse_int_field(body, "answer_reserve", default=0, min_val=0)
             assert answer_reserve is not None
+            budget_ref_max = (
+                configured_max_new
+                if configured_max_new is not None
+                else max(1, self._resolve_effective_context(snapshot) - 8)
+            )
             in_thinking, think_budget = _apply_budget_and_reserve(
                 in_thinking=in_thinking,
                 raw_budget=raw_budget,
                 answer_reserve=answer_reserve,
-                max_new=max_new,
+                max_new=budget_ref_max,
             )
+            if think_budget is None and in_thinking and self.server._thinking_budget_default is not None and self.server._thinking_budget_default > 0:
+                think_budget = self.server._thinking_budget_default
         except BadRequestError as exc:
             self._send_anthropic_error(400, str(exc))
             return
@@ -7577,6 +8296,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         if use_loop_guard:
             tool_loop = detect_tool_loop(full_messages)
             if tool_loop.detected:
+                self.server.record_loop_guard_tool_repeat()
                 render_messages = _inject_tool_loop_note(full_messages, tool_loop.note)
 
         raw_slot = body.get("id_slot", body.get("slot"))
@@ -7600,11 +8320,23 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 add_generation_prompt=True,
                 tools=tools,
                 enable_thinking=True if in_thinking else None,
+                reasoning_effort=anth_reasoning_effort,
                 snapshot=snapshot,
             )
+        except EngineError as exc:
+            self._send_anthropic_error(503, self._safe_engine_error_message(exc), "api_error", code=self._safe_engine_error_code(exc))
+            return
         except (BadRequestError, ValueError) as exc:
             self._send_anthropic_error(400, f"invalid image block: {exc}")
             return
+        max_new, tracker_max_tokens = self._resolve_max_new(configured_max_new, len(prompt_ids), snapshot)
+        if configured_max_new is None and answer_reserve > 0 and in_thinking:
+            in_thinking, think_budget = _apply_budget_and_reserve(
+                in_thinking=True,
+                raw_budget=think_budget,
+                answer_reserve=answer_reserve,
+                max_new=max_new,
+            )
         msg_id = f"msg_{uuid.uuid4().hex[:16]}"
 
         def _anthropic_stop_reason(outcome: GenerationOutcome) -> str:
@@ -7617,6 +8349,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             return "end_turn"
 
         def _run_anth_gen(**kw: Any) -> GenerationOutcome:
+            kw.setdefault("tracker_max_tokens", tracker_max_tokens)
             if anth_pics:
                 with stage_mmi1_temp_file(anth_pics) as staged:
                     return self._run_generation(prompt_ids=prompt_ids, pictures_path=staged.wire_path, snapshot=snapshot, **kw)
@@ -7629,11 +8362,11 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     temperature=temperature,
                     top_p=top_p,
                     top_k=top_k,
-                    min_p=None,
-                    seed=None,
-                    penalty_repeat=None,
-                    penalty_freq=None,
-                    penalty_present=None,
+                    min_p=min_p,
+                    seed=seed,
+                    penalty_repeat=penalty_repeat,
+                    penalty_freq=penalty_freq,
+                    penalty_present=penalty_present,
                     penalty_last_n=None,
                     stop_sequences=stop_sequences,
                     use_loop_guard=use_loop_guard,
@@ -7642,9 +8375,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     tools=tools,
                     id_slot=id_slot,
                 )
-                _apply_tool_choice_filter(outcome, anth_tc_mode, anth_tc_name)
+                _apply_tool_choice_filter(outcome, anth_tc_mode, anth_tc_name, tools)
             except EngineError as exc:
-                self._send_anthropic_error(503, self._safe_engine_error_message(exc), "api_error")
+                self._send_anthropic_error(503, self._safe_engine_error_message(exc), "api_error", code=self._safe_engine_error_code(exc))
                 return
 
             content_blocks: list[dict[str, Any]] = []
@@ -7798,11 +8531,11 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
-                min_p=None,
-                seed=None,
-                penalty_repeat=None,
-                penalty_freq=None,
-                penalty_present=None,
+                min_p=min_p,
+                seed=seed,
+                penalty_repeat=penalty_repeat,
+                penalty_freq=penalty_freq,
+                penalty_present=penalty_present,
                 penalty_last_n=None,
                 stop_sequences=stop_sequences,
                 use_loop_guard=use_loop_guard,
@@ -7838,9 +8571,10 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
         except EngineError as exc:
             try:
+                err_code, err_msg = self._classify_engine_error(exc)
                 self._write_sse_event(
                     "error",
-                    {"type": "error", "error": {"type": "api_error", "code": "engine_error", "message": self._safe_engine_error_message(exc)}},
+                    {"type": "error", "error": {"type": "api_error", "code": "engine_error", "reason": err_code, "message": err_msg}},
                 )
                 self._end_chunked()
             except OSError:
@@ -7985,6 +8719,7 @@ class MayaHTTPServer(ThreadingHTTPServer):
         live_vision_probe = getattr(self.engine, "count_image_tokens", None)
         self.vision_counter = VisionTokenCounter(
             exact_probe=(live_vision_probe if callable(live_vision_probe) else None),
+            vision_info=_capture_engine_info(self.engine),
         )
         prices_store = (
             Path(self.config.settings_file).with_name("api_prices.json")
@@ -8011,6 +8746,21 @@ class MayaHTTPServer(ThreadingHTTPServer):
         )
         self._port_override: int | None = None
         self._thinking_budget_default: int | None = None
+        self._reload_lock = threading.Lock()
+        self._reload_state: dict[str, Any] | None = None
+        self._reload_thread: threading.Thread | None = None
+        self._loop_guard_lock = threading.Lock()
+        self._loop_guard_stats: dict[str, Any] = {
+            "on": bool(self.config.enable_loop_guard),
+            "detected": 0,
+            "penalised": 0,
+            "thinking_closed": 0,
+            "stopped": 0,
+            "tool_repeats": 0,
+            "tool_blocked": 0,
+            "kept_going": 0,
+            "collapsed": 0,
+        }
         self._load_server_settings()
         self._update_status: dict[str, Any] = {
             "available": False,
@@ -8042,6 +8792,7 @@ class MayaHTTPServer(ThreadingHTTPServer):
             new_probe = getattr(new_engine, "count_image_tokens", None)
             self.vision_counter.invalidate_cache(
                 exact_probe=(new_probe if callable(new_probe) else None),
+                vision_info=_capture_engine_info(new_engine),
             )
             if isinstance(spec.config, Mapping):
                 api_price = spec.config.get("api_price")
@@ -8055,6 +8806,9 @@ class MayaHTTPServer(ThreadingHTTPServer):
                     self.models_controller.active_file = spec.config_file
                 # Restore loaded=True on EVERY switch AND lazy supervisor commit (P0-S2).
                 self.models_controller.loaded = True
+            self._loaded_disk_ctx = self._read_disk_ctx(
+                spec.config_file or (self.models_controller.active_file if hasattr(self, "models_controller") else None)
+            )
 
         # Populate COMPLETE initial ModelRuntimeSpec so the very FIRST failed switch recovers cleanly (P1-01/P0-08/R6-1).
         if initial_spec is not None:
@@ -8102,17 +8856,121 @@ class MayaHTTPServer(ThreadingHTTPServer):
                 eff_settings = dict(eff_cfg.get("settings") or {}) if isinstance(eff_cfg.get("settings"), Mapping) else {}
                 eff_settings["ctx_max"] = int(eff_ctx_val)
                 eff_cfg["settings"] = eff_settings
+            cfg_ctx_val: int | None = None
+            raw_s = eff_cfg.get("settings")
+            if isinstance(raw_s, Mapping):
+                raw_c = raw_s.get("ctx_max")
+                if isinstance(raw_c, int) and not isinstance(raw_c, bool) and raw_c >= 16:
+                    cfg_ctx_val = int(raw_c)
             target_spec = ModelRuntimeSpec(
                 model_id=target_id,
                 model_path=target_model_path,
                 config_file=cfg_path.name,
                 env=dict(eff_cfg.get("env") or {}),
-                max_context=int(eff_ctx_val or 0),
+                max_context=int(eff_ctx_val or cfg_ctx_val or 0),
                 config=eff_cfg,
             )
             res = self.supervisor.switch(target_spec)
             return bool(res.get("switched", True))
 
+        def _restart_active_settings(cfg_path: Path, cfg_data: Mapping[str, Any]) -> bool:
+            if not self.supervisor.has_engine_factory:
+                return False
+            s_map = cfg_data.get("settings") if isinstance(cfg_data.get("settings"), Mapping) else {}
+            new_ctx = s_map.get("ctx_max")
+            if isinstance(new_ctx, int) and not isinstance(new_ctx, bool) and new_ctx >= 16:
+                if self._explicit_cli_context is not None and int(self._explicit_cli_context) != int(new_ctx):
+                    self._explicit_cli_context = None
+                    if self._context_override is not None:
+                        self._context_override = None
+                        self._save_server_settings()
+                elif self._context_override is not None and int(self._context_override) != int(new_ctx):
+                    self._context_override = None
+                    self._save_server_settings()
+            eff_ctx_val = self.effective_context_override()
+            eff_cfg = dict(cfg_data)
+            if eff_ctx_val is not None:
+                eff_s = dict(eff_cfg.get("settings") or {}) if isinstance(eff_cfg.get("settings"), Mapping) else {}
+                eff_s["ctx_max"] = int(eff_ctx_val)
+                eff_cfg["settings"] = eff_s
+            resolved_ctx = (
+                int(eff_ctx_val)
+                if eff_ctx_val is not None
+                else (int(new_ctx) if isinstance(new_ctx, int) and not isinstance(new_ctx, bool) and new_ctx >= 16 else int(getattr(self.engine, "max_context", 0) or 0))
+            )
+            target_spec = ModelRuntimeSpec(
+                model_id=str(eff_cfg.get("model_id") or self.config.model_id),
+                model_path=str(eff_cfg.get("model_path") or self.supervisor.active_spec.model_path),
+                config_file=cfg_path.name,
+                env=dict(eff_cfg.get("env") or {}),
+                max_context=resolved_ctx,
+                config=eff_cfg,
+            )
+            return self.start_live_reload(
+                target_spec,
+                to_context=int(target_spec.max_context) if target_spec.max_context else None,
+                reason="settings",
+            )
+
+        def _load_active_from_disk() -> Any:
+            if not self.supervisor.has_engine_factory or (self.engine is not None and self.engine.is_running):
+                return self.supervisor.load()
+            prev_spec = self.supervisor.active_spec
+            active_file = (
+                (self.models_controller.active_file if hasattr(self, "models_controller") else None)
+                or prev_spec.config_file
+                or self.config.active_config_file
+                or ""
+            )
+            if not active_file or self.config.configs_dir is None:
+                return self.supervisor.load()
+            try:
+                cfg_path = self.models_controller._resolve_config_path(active_file)
+                if not cfg_path.is_file() or _is_reparse_or_symlink(cfg_path):
+                    return self.supervisor.load()
+                cfg_data = copy.deepcopy(config_store.read_config(cfg_path, strict_scope=True).config)
+            except Exception:
+                return self.supervisor.load()
+            s_map = cfg_data.get("settings") if isinstance(cfg_data.get("settings"), Mapping) else {}
+            disk_ctx = s_map.get("ctx_max")
+            if (
+                isinstance(disk_ctx, int)
+                and not isinstance(disk_ctx, bool)
+                and disk_ctx >= 16
+                and disk_ctx != self._loaded_disk_ctx
+            ):
+                self._explicit_cli_context = None
+                if self._context_override is not None:
+                    self._context_override = None
+                    self._save_server_settings()
+            eff_ctx_val = self.effective_context_override()
+            eff_cfg = dict(cfg_data)
+            if eff_ctx_val is not None:
+                eff_s = dict(eff_cfg.get("settings") or {}) if isinstance(eff_cfg.get("settings"), Mapping) else {}
+                eff_s["ctx_max"] = int(eff_ctx_val)
+                eff_cfg["settings"] = eff_s
+            resolved_ctx = (
+                int(eff_ctx_val)
+                if eff_ctx_val is not None
+                else (int(disk_ctx) if isinstance(disk_ctx, int) and not isinstance(disk_ctx, bool) and disk_ctx >= 16 else int(prev_spec.max_context or 0))
+            )
+            target_spec = ModelRuntimeSpec(
+                model_id=str(eff_cfg.get("model_id") or prev_spec.model_id or self.config.model_id),
+                model_path=str(eff_cfg.get("model_path") or prev_spec.model_path),
+                config_file=cfg_path.name,
+                command=() if eff_cfg.get("model_path") else prev_spec.command,
+                env=dict(eff_cfg.get("env") or {}),
+                max_context=resolved_ctx,
+                images=prev_spec.images,
+                expected_arch=prev_spec.expected_arch,
+                config=eff_cfg,
+                effective_backend=prev_spec.effective_backend,
+            )
+            return self.supervisor.switch(target_spec)
+
+        self._loaded_disk_ctx: int | None = self._read_disk_ctx(
+            eff_initial_spec.config_file or self.config.active_config_file
+        )
         self.models_controller = ModelsController(
             active_model_id=self.config.model_id,
             active_file=eff_initial_spec.config_file or self.config.active_config_file,
@@ -8121,8 +8979,10 @@ class MayaHTTPServer(ThreadingHTTPServer):
             data_dir=Path(self.config.data_dir) if self.config.data_dir is not None else None,
             context_override_fn=self.effective_context_override,
             on_unload=self.supervisor.unload,
-            on_load=self.supervisor.load,
+            on_load=_load_active_from_disk,
             on_switch=_switch_via_supervisor,
+            can_restart_fn=lambda: bool(self.supervisor.has_engine_factory),
+            on_settings_restart=_restart_active_settings,
         )
         self.models_controller.loaded = bool(self.supervisor.status().loaded)
         # Apply active model's per-model pricing override at startup if present (P1-C1).
@@ -8172,7 +9032,9 @@ class MayaHTTPServer(ThreadingHTTPServer):
         *,
         custom_renderer: Callable[..., str] | None = None,
     ) -> Callable[..., str]:
-        if custom_renderer is not None:
+        # The launcher's built-in wrapper only forwards effort for NemoChonk.
+        # Bind the server's dialect renderer on initial load just as on a switch.
+        if custom_renderer is not None and (dialect is None or getattr(custom_renderer, "__module__", "") != "maya_app.cli"):
             return custom_renderer
         if dialect is not None:
             def _dialect_render(
@@ -8187,9 +9049,20 @@ class MayaHTTPServer(ThreadingHTTPServer):
                 kw: dict[str, Any] = {}
                 if enable_thinking is not None:
                     kw["enable_thinking"] = enable_thinking
-                # R5-5: Restrict reasoning_effort template forwarding strictly to NemoChonk so all other 5 families preserve established prompt behaviour.
-                if reasoning_effort is not None and getattr(dialect, "name", "") == "nemochonk":
-                    kw["reasoning_effort"] = reasoning_effort
+                if reasoning_effort is not None:
+                    level = reasoning_effort
+                    if level in ("off", "disabled", "no_think", "false", "minimal"):
+                        level = "none"
+                    elif level in ("xhigh", "maximum"):
+                        level = "max"
+                    elif level in ("auto", "default"):
+                        level = None
+                    # Qwen's neutral thinking prompt is called medium in the v2
+                    # dialect. Its high alias would select the xhigh instruction.
+                    if dialect.name == "qwen4moe" and level == "high":
+                        level = "medium"
+                    if level is not None:
+                        kw["reasoning_effort"] = level
                 return dialect.render(
                     list(messages),
                     tools=list(tools) if tools is not None else None,
@@ -8396,6 +9269,22 @@ class MayaHTTPServer(ThreadingHTTPServer):
                 tmp_path.unlink()
             raise
 
+    def _read_disk_ctx(self, cfg_file: str | None) -> int | None:
+        if not cfg_file or self.config.configs_dir is None:
+            return None
+        try:
+            cfg_p = Path(self.config.configs_dir) / cfg_file
+            if not cfg_p.is_file() or _is_reparse_or_symlink(cfg_p):
+                return None
+            cfg_r = config_store.read_config(cfg_p, strict_scope=True)
+            s_map = cfg_r.config.get("settings") if isinstance(cfg_r.config.get("settings"), Mapping) else {}
+            val = s_map.get("ctx_max")
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 16:
+                return int(val)
+        except Exception:
+            pass
+        return None
+
     def effective_context_override(self) -> int | None:
         """Return effective live context override honoring explicit CLI > saved server_settings.json (A25)."""
         if self._explicit_cli_context is not None:
@@ -8404,28 +9293,185 @@ class MayaHTTPServer(ThreadingHTTPServer):
             return int(self._context_override)
         return None
 
+    def record_loop_guard_action(self, kind: str) -> None:
+        with self._loop_guard_lock:
+            self._loop_guard_stats["detected"] += 1
+            if kind == ACTION_PENALTY:
+                self._loop_guard_stats["penalised"] += 1
+            elif kind == ACTION_CLOSE_THINKING:
+                self._loop_guard_stats["thinking_closed"] += 1
+            elif kind == ACTION_STOP:
+                self._loop_guard_stats["stopped"] += 1
+
+    def record_loop_guard_tool_repeat(self) -> None:
+        with self._loop_guard_lock:
+            self._loop_guard_stats["tool_repeats"] += 1
+
+    def get_loop_guard_stats(self) -> dict[str, Any]:
+        with self._loop_guard_lock:
+            return dict(self._loop_guard_stats)
+
+    def get_reload_state(self) -> dict[str, Any] | None:
+        with self._reload_lock:
+            if self._reload_state is None:
+                return None
+            out = dict(self._reload_state)
+        if out.get("state") in ("waiting", "running"):
+            sup_phase = str(self.supervisor.status().phase or "")
+            if sup_phase == "draining":
+                out["state"] = "waiting"
+            else:
+                out["state"] = "running"
+        return out
+
+    def persist_active_model_context(self, ctx: int) -> None:
+        """Best-effort persist of ctx_max into the active model's config JSON."""
+        ctrl = getattr(self, "models_controller", None)
+        if ctrl is None or ctrl.configs_dir is None or not ctrl.active_file:
+            return
+        with ctrl._lock:
+            try:
+                cfg_path = ctrl._resolve_config_path(ctrl.active_file)
+                res = config_store.read_config(cfg_path, strict_scope=True)
+                updated = copy.deepcopy(res.config)
+                settings = dict(updated.get("settings") or {})
+                settings["ctx_max"] = int(ctx)
+                updated["settings"] = settings
+                user_ov = dict(updated.get("user_overrides") or {})
+                user_ov_s = dict(user_ov.get("settings") or {})
+                user_ov_s["ctx_max"] = int(ctx)
+                user_ov["settings"] = user_ov_s
+                updated["user_overrides"] = user_ov
+                config_store.save_config(cfg_path, updated, strict_scope=True, preserve_overrides=True)
+            except Exception:
+                pass
+
+    def start_live_reload(
+        self,
+        target_spec: ModelRuntimeSpec,
+        *,
+        to_context: int | None = None,
+        reason: str = "context",
+    ) -> bool:
+        """Start an asynchronous live supervisor reload for context or engine settings."""
+        if not self.supervisor.has_engine_factory:
+            return False
+        started = time.time()
+        cur_ctx = int(getattr(self.engine, "max_context", 0) or self.effective_context_override() or 0)
+        active_reqs = len(self.live_tracker.snapshot()["live"]["requests"])
+        with self._reload_lock:
+            if self._reload_state and self._reload_state.get("state") in ("waiting", "running"):
+                raise ModelsControlError(
+                    "A model reload is already in progress.",
+                    status=409,
+                    code="reload_in_progress",
+                )
+            self._reload_state = {
+                "state": "waiting" if active_reqs > 0 else "running",
+                "to": to_context,
+                "reason": reason,
+                "context": cur_ctx,
+                "started": started,
+                "ended": None,
+                "error": None,
+            }
+
+        def _worker() -> None:
+            try:
+                self.supervisor.switch(target_spec)
+                new_ctx = int(getattr(self.engine, "max_context", 0) or to_context or cur_ctx)
+                with self._reload_lock:
+                    self._reload_state = {
+                        "state": "done",
+                        "to": to_context,
+                        "reason": reason,
+                        "context": new_ctx,
+                        "started": started,
+                        "ended": time.time(),
+                        "error": None,
+                    }
+            except Exception as exc:
+                with self._reload_lock:
+                    self._reload_state = {
+                        "state": "failed",
+                        "to": to_context,
+                        "reason": reason,
+                        "context": int(getattr(self.engine, "max_context", 0) or cur_ctx),
+                        "started": started,
+                        "ended": time.time(),
+                        "error": str(exc) or "the engine did not start",
+                    }
+
+        t = threading.Thread(target=_worker, name=f"maya-reload-{reason}", daemon=True)
+        self._reload_thread = t
+        t.start()
+        return True
+
+    def trigger_context_reload(self, ctx: int) -> bool:
+        """Build target_spec for the active model at ``ctx`` and trigger live supervisor reload."""
+        if not self.supervisor.has_engine_factory:
+            return False
+        prev_spec = self.supervisor.active_spec
+        cfg_data: dict[str, Any] = {}
+        cfg_file = prev_spec.config_file or (self.models_controller.active_file or "")
+        if cfg_file and self.models_controller.configs_dir is not None:
+            try:
+                cfg_path = self.models_controller._resolve_config_path(cfg_file)
+                cfg_data = copy.deepcopy(config_store.read_config(cfg_path, strict_scope=True).config)
+            except Exception:
+                cfg_data = copy.deepcopy(dict(prev_spec.config or {}))
+        else:
+            cfg_data = copy.deepcopy(dict(prev_spec.config or {}))
+        s_map = dict(cfg_data.get("settings") or {}) if isinstance(cfg_data.get("settings"), Mapping) else {}
+        s_map["ctx_max"] = int(ctx)
+        cfg_data["settings"] = s_map
+        target_spec = ModelRuntimeSpec(
+            model_id=str(cfg_data.get("model_id") or prev_spec.model_id or self.config.model_id),
+            model_path=str(cfg_data.get("model_path") or prev_spec.model_path),
+            config_file=cfg_file,
+            command=() if cfg_data.get("model_path") else prev_spec.command,
+            env=dict(cfg_data.get("env") or prev_spec.env or {}),
+            max_context=int(ctx),
+            images=prev_spec.images,
+            expected_arch=prev_spec.expected_arch,
+            config=cfg_data,
+            effective_backend=prev_spec.effective_backend,
+        )
+        return self.start_live_reload(target_spec, to_context=int(ctx), reason="context")
+
+    def snapshot_current_runtime(self) -> _RuntimeSnapshot:
+        """Atomically capture current runtime tuple and engine INFO without triggering lazy startup."""
+        with self._runtime_lock:
+            return _RuntimeSnapshot(
+                (self.engine, self.tokenizer, self.dialect, self._template_renderer, self.config.model_id),
+                generation=self._runtime_generation,
+                was_running=bool(self.engine.is_running),
+                engine_info=_capture_engine_info(self.engine),
+            )
+
     def acquire_runtime_snapshot(
         self,
         requested_model: Any = None,
     ) -> _RuntimeSnapshot:
         """Wait for committed ready runtime generation OUTSIDE _runtime_lock before prompt preparation (A09 / A10 / R3-08)."""
         if self.supervisor.admissions_frozen:
-            raise EngineError("model transition in progress; retry shortly")
+            raise EngineModelTransitionError("model transition in progress; retry shortly")
         # A10: ALL concurrent lazy callers MUST wait for the committed ready runtime generation
         # (NOT merely engine.is_running, which turns True before tokenizer & runtime generation commit!).
         if self.supervisor.lazy_load:
             sup_st = self.supervisor.status()
             if not sup_st.loaded or sup_st.loading:
                 if self.supervisor.admissions_frozen:
-                    raise EngineError("model transition in progress; retry shortly")
+                    raise EngineModelTransitionError("model transition in progress; retry shortly")
                 self.supervisor.ensure_started()
         with self._runtime_lock:
             if self.supervisor.admissions_frozen:
-                raise EngineError("model transition in progress; retry shortly")
+                raise EngineModelTransitionError("model transition in progress; retry shortly")
             snap = _RuntimeSnapshot(
                 (self.engine, self.tokenizer, self.dialect, self._template_renderer, self.config.model_id),
                 generation=self._runtime_generation,
                 was_running=bool(self.engine.is_running),
+                engine_info=_capture_engine_info(self.engine),
             )
         if requested_model is not None and str(requested_model).strip():
             req_m = str(requested_model).strip()
@@ -8518,6 +9564,7 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 0,
     model_id: str = "maya-core",
+    default_max_tokens: int | None = None,
     tokenizer: TokenizerAdapter | None = None,
     enable_loop_guard: bool = True,
     template_renderer: Callable[..., str] | None = None,
@@ -8551,13 +9598,14 @@ def create_server(
     if maya_version is None or not str(maya_version).strip():
         from .. import __version__ as _app_ver
 
-        eff_maya_version = str(_app_ver or "2.0.1").strip() or "2.0.1"
+        eff_maya_version = str(_app_ver or "2.0.4").strip() or "2.0.4"
     else:
         eff_maya_version = str(maya_version).strip()
     cfg = ServeConfig(
         host=host,
         port=port,
         model_id=model_id,
+        default_max_tokens=default_max_tokens,
         enable_loop_guard=enable_loop_guard,
         web_dir=web_dir,
         enable_web_ui=enable_web_ui,

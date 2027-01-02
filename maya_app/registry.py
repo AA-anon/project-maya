@@ -152,6 +152,17 @@ class RegistryError(Exception):
     """Base error raised by the ``maya_app`` manifest registry."""
 
 
+class DeepSeekEXL3Error(RegistryError):
+    """The checkpoint is identifiable, but this core cannot bind its companions."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "DeepSeek EXL3 cannot be activated safely. This core cannot bind the required "
+            "Engram tables or the bundled drafter and vision tensors. Use a supported "
+            "DeepSeek GGUF or keep using the complete EXL3 model with v1.2.48."
+        )
+
+
 class ManifestError(RegistryError):
     """Raised when a manifest or catalog file fails schema-1 validation."""
 
@@ -748,13 +759,15 @@ _ARCH_TO_CANONICAL: Dict[str, str] = {
     "nemochonk": "nemochonk",
     "mistral5": "nemochonk",
     "mistral": "nemochonk",
-    "glm53": "glm53",
+    "glm53": "glm53", "glm5_3": "glm53",
     "glm5-next": "glm53",
     "glm5next": "glm53",
     "glm4_moe": "glm53",
     "glm_moe_dsa": "glm53",
     "deepseek4": "ds4",
     "deepseek41": "ds4",
+    "deepseek_v41": "ds4",
+    "deepseek_v41_text": "ds4",
     "deepseek2": "ds4",
     "ds4": "ds4",
     "hy4": "hy4",
@@ -2211,6 +2224,12 @@ def inspect_safetensors_files_identity(files: Sequence[str | Path]) -> Optional[
     return merge_compatible_identities(resolved_ids, strict_all=True)
 
 
+def declares_deepseek_exl3(directory: Path) -> bool:
+    """For refusal diagnostics only. A config cannot authenticate missing or unindexed shards."""
+    config = _read_bounded_json_file(directory / "config.json") or {}
+    return str(config.get("model_type") or "").lower() in ("deepseek_v41", "deepseek_v41_text")
+
+
 def inspect_safetensors_identity(path: str | Path) -> Optional[Dict[str, Any]]:
     """Inspect a safetensors/EXL3 file or directory using real tensor headers & O(N) bidirectional shard manifests (A13 / N12)."""
     p = Path(path)
@@ -2306,6 +2325,10 @@ def validate_model_variant(
             if fmt_kind == "gguf":
                 if inspected is None:
                     raise RegistryError(f"unreadable or invalid GGUF header metadata for {fp}")
+                # A caller cannot supply missing NextN geometry for a concrete GGUF.
+                for key in tuple(meta):
+                    if key.endswith(".nextn_predict_layers") or key in ("nextn_predict_layers", "has_blk45_nextn"):
+                        del meta[key]
                 meta.update(inspected)
                 file_arch = _meta_str(inspected, "general.architecture", "architecture").strip().lower()
                 name_low = _meta_str(meta, "general.name", "name", "variant", "model_name").lower()
@@ -2317,6 +2340,8 @@ def validate_model_variant(
                 file_arch = str(inspected.get("architecture") or "").strip().lower()
             elif fmt_kind == "safetensors":
                 if inspected is None:
+                    if declares_deepseek_exl3(fp.parent):
+                        raise DeepSeekEXL3Error()
                     raise RegistryError(f"unreadable or unsupported safetensors/EXL3 model identity for {fp}")
                 meta.update(inspected)
                 declared_fmt = "exl3"
@@ -2324,6 +2349,8 @@ def validate_model_variant(
             elif fmt_kind == "metadata":
                 raise RegistryError(f"metadata descriptor is not a runnable model weight file: {fp.name!r}")
             elif fmt_kind == "unsupported" and require_positive_evidence:
+                if fp.is_dir() and declares_deepseek_exl3(fp):
+                    raise DeepSeekEXL3Error()
                 raise RegistryError(f"unsupported or unrecognised model file format: {fp.name!r}")
 
     # File-derived architecture ALWAYS takes precedence over caller-supplied architecture; reject contradictions!
@@ -2358,6 +2385,10 @@ def validate_model_variant(
         )
 
     canonical_family = mid_norm or arch_family
+    if canonical_family == "ds4" and declared_fmt in ("exl3", "safetensors"):
+        # The native EXL3 view omits the lookup rows even if sidecars exist.
+        # An indexed trunk or a legacy --engram-table path cannot prove readiness.
+        raise DeepSeekEXL3Error()
     if require_positive_evidence and not canonical_family:
         raise RegistryError(
             f"unable to positively identify one of the 6 approved v2.0.0 model families ({', '.join(IN_SCOPE_MODEL_IDS)})"
@@ -2451,17 +2482,25 @@ def validate_model_variant(
                     f"Use v1.2.48 ({V1248_RELEASE_URL}). Your files remain intact."
                 ),
             )
-        if n_layers is not None and n_layers != 45:
+        nextn = [value for key, value in meta.items()
+                 if key == "nextn_predict_layers" or key.endswith(".nextn_predict_layers")]
+        flash_geometry = (
+            (n_layers == 45 and all(v == 0 for v in nextn) and not meta.get("has_blk44_nextn"))
+            or (n_layers == 46 and bool(nextn) and all(type(v) is int and v == 1 for v in nextn)
+                and meta.get("has_blk45_nextn") is True and n_exp == 288)
+        )
+        if n_layers is not None and not flash_geometry:
             raise OutOfScopeModelError(
                 "glm53-744b",
-                reason=f"GLM-5.3 variant has {n_layers} layers; v2.0.0 requires GLM-5.3-Flash (45 layers, 288 experts).",
+                reason=f"GLM-5.3 variant has {n_layers} layers; Flash requires 45 trunk layers, "
+                       "288 experts and optionally one verified NextN block.",
             )
         if n_exp is not None and n_exp != 288:
             raise OutOfScopeModelError(
                 "glm53-744b",
                 reason=f"GLM-5.3 variant has {n_exp} experts; v2.0.0 requires GLM-5.3-Flash (45 layers, 288 experts).",
             )
-        if require_positive_evidence and (n_layers != 45 or n_exp != 288):
+        if require_positive_evidence and (not flash_geometry or n_exp != 288):
             raise RegistryError(
                 "GLM-5.3-Flash requires positive geometry evidence (45 layers, 288 experts); "
                 f"got layers={n_layers!r}, experts={n_exp!r}"
@@ -2486,7 +2525,7 @@ def inspect_gguf_files_identity(files: Sequence[str | Path]) -> Optional[Dict[st
     for cand in paths:
         if not cand.is_file():
             return None
-        cm = inspect_gguf_header_metadata(cand)
+        cm = _read_gguf_header(cand)
         if cm is None:
             return None
         # GGUF split.no is zero-based. A renamed single part is not a complete model.
@@ -2527,13 +2566,30 @@ def inspect_gguf_files_identity(files: Sequence[str | Path]) -> Optional[Dict[st
         else:
             if csig != primary_sig:
                 return None
+    if primary_sig[0] == "glm53" and primary_sig[1] in (45, 46):
+        # Each independent set must supply its own evidence, even in a mixed directory.
+        groups: Dict[Tuple[Path, str, int, str], bool] = {}
+        marker = f"has_blk{primary_sig[1] - 1}_nextn"
+        for cand, cm in metas:
+            match = shard_re.match(cand.name)
+            key = (cand.parent, match["prefix"] if match else cand.name,
+                   int(match["tot"]) if match else 0, cand.suffix)
+            if marker not in cm:  # Higher shards can omit architecture and geometry.
+                cm = _read_gguf_header(cand, glm_layers=primary_sig[1])
+                if cm is None:
+                    return None
+            groups[key] = groups.get(key, False) or cm[marker]
+            for k, v in cm.items():
+                if k.endswith(".nextn_predict_layers") and v != primary_meta.get(k):
+                    return None
+        if any(found != (primary_sig[1] == 46) for found in groups.values()):
+            return None
+        primary_meta[marker] = primary_sig[1] == 46
     return primary_meta
 
 
 def inspect_gguf_header_metadata(path: str | Path) -> Optional[Dict[str, Any]]:
     """Lightweight stdlib GGUF header metadata reader for variant allowlist enforcement (A13 / N11)."""
-    import struct
-
     p = Path(path)
     if not p.exists():
         return None
@@ -2557,6 +2613,25 @@ def inspect_gguf_header_metadata(path: str | Path) -> Optional[Dict[str, Any]]:
                 and "drafter" not in c.name.lower()
             )
             return inspect_gguf_files_identity(cands)
+    meta = _read_gguf_header(p)
+    if meta is None:
+        return None
+    family, layers, *_ = _variant_agreement_signature(meta)
+    if family == "glm53" and layers in (45, 46):
+        match = re.fullmatch(r"(.+)-00001-of-(\d{5})(\.gguf(?:_file)?)", p.name, re.I)
+        if match:
+            prefix, total, suffix = match.groups()
+            if not 1 <= int(total) <= 1024:
+                return None
+            return inspect_gguf_files_identity([
+                p.with_name(f"{prefix}-{idx:05d}-of-{total}{suffix}") for idx in range(1, int(total) + 1)
+            ])
+    return meta
+
+
+def _read_gguf_header(p: Path, *, glm_layers: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    import struct
+
     if not p.is_file():
         return None
     try:
@@ -2619,6 +2694,419 @@ def inspect_gguf_header_metadata(path: str | Path) -> Optional[Dict[str, Any]]:
                 val = _read_val(vtype, keep)
                 if keep and val is not None:
                     meta[k] = val
+            if glm_layers is None:
+                family, layers, *_ = _variant_agreement_signature(meta)
+                if family == "glm53":
+                    glm_layers = layers
+            if glm_layers in (45, 46):
+                # Only parse tensor descriptors, never seek into the weight data.
+                if _n_tensors > 100000:
+                    return None
+                marker = f"has_blk{glm_layers - 1}_nextn"
+                tensor = f"blk.{glm_layers - 1}.nextn.eh_proj.weight"
+                meta[marker] = False
+                for _ in range(_n_tensors):
+                    name = _read_str()
+                    dims, = struct.unpack("<I", fh.read(4))
+                    if not 1 <= dims <= 4:
+                        return None
+                    size = 8 * dims + 12
+                    if len(fh.read(size)) != size:
+                        return None
+                    if name == tensor:
+                        meta[marker] = True
+                        break
             return meta
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------------------
+# V1.2.48-parity per-model & per-quant defaults (all 6 approved models,
+# including NemoChonk wired here without modifying models/nemochonk/*).
+# ---------------------------------------------------------------------------
+
+V1_THINK_BUDGET_DEFAULT: int = 32768
+V1_THINK_BUDGET_MIN: int = 256
+V1_THINK_BUDGET_MAX: int = 262144
+V1_NEMOCHONK_KV_AUTO_SWITCH: int = 524288
+V1_HY4_KV_AUTO_Q8_THRESHOLD: int = 131072
+
+V1_MODEL_DEFAULTS: Mapping[str, Mapping[str, Any]] = {
+    "ds4": {
+        "sampling": {"temperature": 1.0, "top_p": 1.0},
+        "reasoning_effort": "high",
+        "thinking_budget": V1_THINK_BUDGET_DEFAULT,
+        "ablate_default": "off",
+        "kv_default": "auto",
+        "kv_preferred": "mla_fp4",
+        "ctx_default": 65536,
+        "ctx_recommended_max": 262144,
+        "ctx_max": 1048576,
+        "ctx_choices": (32768, 65536, 131072, 262144, 524288, 1048576),
+        "drafter_default": "dspark",
+        "drafter_choices": ("dspark", "none"),
+        "drafting_default": "auto",
+        "spec_min_p": 0.5,
+        "dspark_conf": 0.5,
+        "dspark_cum": 0.5,
+        "suffix_draft": 3,
+        "drafter_vram_gb": 1.6,
+        "tp_gguf_default": 1,
+        "tp_exl3_default": 2,
+    },
+    "glm53": {
+        "sampling": {"temperature": 1.0, "top_p": 0.95},
+        "reasoning_effort": "max",
+        "thinking_budget": V1_THINK_BUDGET_DEFAULT,
+        "ablate_default": "off",
+        "kv_default": "auto",
+        "kv_preferred": "q8",
+        "indexer_quant_default": True,
+        "ctx_default": 32768,
+        "ctx_recommended_max": 131072,
+        "ctx_max": 1048576,
+        "ctx_choices": (8192, 32768, 65536, 131072, 262144, 524288, 1048576),
+        "drafter_default": "mtp",
+        "drafter_choices": ("mtp", "dflash2", "none"),
+        "drafting_default": "auto",
+        "spec_min_p": 0.5,
+        "drafter_vram_gb": 1.4,
+    },
+    "nemochonk": {
+        "sampling": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+        "reasoning_effort": "high",
+        "thinking_budget": V1_THINK_BUDGET_DEFAULT,
+        "ablate_default": "off",
+        "kv_default": "auto",
+        "kv_preferred": "f16",
+        "kv_auto_switch_ctx": V1_NEMOCHONK_KV_AUTO_SWITCH,
+        "ctx_default": 32768,
+        "ctx_recommended_max": 131072,
+        "ctx_max": 1048576,
+        "ctx_choices": (8192, 32768, 65536, 131072, 262144, 524288, 1048576),
+        "drafter_default": "mtp",
+        "drafter_choices": ("auto", "mtp+lookup", "mtp", "lookup", "off"),
+        "drafting_default": "auto",
+        "spec_min_p": 0.5,
+        "drafter_vram_gb": 1.2,
+    },
+    "qwen4moe": {
+        "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+        "reasoning_effort": "high",
+        "thinking_budget": V1_THINK_BUDGET_DEFAULT,
+        "ablate_default": "off",
+        "kv_default": "q8",
+        "kv_preferred": "q8",
+        "ctx_default": 32768,
+        "ctx_recommended_gpu": 131072,
+        "ctx_recommended_max": 262144,
+        "ctx_max": 1048576,
+        "ctx_choices": (8192, 32768, 65536, 131072, 262144, 524288, 1048576),
+        "drafter_default": "mtp",
+        "drafter_choices": ("auto", "mtp", "lookup", "mtp+lookup", "off"),
+        "drafting_default": "auto",
+        "drafting_sycl_default": "off",
+        "spec_min_p": 0.5,
+        "drafter_vram_gb": 0.6,
+        "drafter_q8_file_gb": 2.0,
+        "fitq_mtp_rule": "q8_if_full_vram_else_builtin",
+        "draft_min_gain": 1.05,
+    },
+    "hy4": {
+        "sampling": {"temperature": 0.9, "top_p": 1.0},
+        "reasoning_effort": "high",
+        "thinking_budget": V1_THINK_BUDGET_DEFAULT,
+        "ablate_default": "off",
+        "kv_default": "auto",
+        "kv_preferred": "auto",
+        "kv_auto_q8_ctx": V1_HY4_KV_AUTO_Q8_THRESHOLD,
+        "ctx_default": 65536,
+        "ctx_recommended_max": 262144,
+        "ctx_max": 1048576,
+        "ctx_choices": (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576),
+        "drafter_default": "dfly2",
+        "drafter_choices": ("auto", "dfly2", "mtp", "none"),
+        "drafting_default": "auto",
+        "draft_window": 5,
+        "draft_floor": 0.80,
+        "mtp_draft_window": 3,
+        "mtp_draft_floor": 0.55,
+        "draft_tie_margin": 0.02,
+        "mtp_vram_bf16_scale": 0.56,
+        "dfly2_extra_mib": 32,
+        "drafter_vram_gb": 1.8,
+    },
+    "ik2": {
+        "sampling": {"temperature": 1.0, "top_p": 1.0},
+        "reasoning_effort": "high",
+        "thinking_budget": 0,
+        "ablate_default": "off",
+        "kv_default": "auto",
+        "kv_preferred": "fp8",
+        "ctx_default": 32768,
+        "ctx_recommended_max": 262144,
+        "ctx_max": 1048576,
+        "ctx_choices": (32768, 65536, 131072, 262144, 524288, 1048576),
+        "drafter_default": "dspark",
+        "drafter_choices": ("auto", "dspark", "lookup", "off"),
+        "drafting_default": "auto",
+        "draft_resident_vram_only": True,
+        "drafter_vram_gb": 0.9,
+    },
+}
+
+# Per-(model_id, normalized_quant_tier) overrides from v1.2.48 tools/maya_quants.py
+V1_QUANT_OVERRIDES: Mapping[Tuple[str, str], Mapping[str, Any]] = {
+    ("glm53", "maya-xs"): {
+        "sampling": {"temperature": 0.7, "top_p": 0.95, "min_p": 0.05},
+        "thinking_budget": 8192,
+        "kv_default": "q8",
+        "kv_preferred": "q8",
+        "ctx_default": 131072,
+    },
+    ("ds4", "maya-xs"): {
+        "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+    },
+    ("ds4", "1214-maya-xs"): {
+        "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+    },
+}
+
+
+def _normalize_quant_tier_key(quant_id: Optional[str]) -> str:
+    raw = str(quant_id or "").strip().lower()
+    if not raw:
+        return ""
+    if "1214" in raw and "maya-xs" in raw:
+        return "1214-maya-xs"
+    if raw.startswith("maya-xs") or raw == "xs":
+        return "maya-xs"
+    if raw.startswith("maya-s24"):
+        return "maya-s24"
+    if raw.startswith("maya-s") or raw == "s":
+        return "maya-s"
+    if raw.startswith("maya-m") or raw == "m":
+        return "maya-m"
+    if raw.startswith("maya-l") or raw == "l":
+        return "maya-l"
+    return raw
+
+
+def resolve_sampling_defaults(
+    model_id: str,
+    *,
+    quant_id: Optional[str] = None,
+) -> Tuple[Dict[str, Any], str]:
+    """Return ``(sampling_dict, reasoning_effort)`` matching v1.2.48 ``MODEL_DEFAULTS`` / ``QUANT_SAMPLING``."""
+    mid = normalize_model_key(model_id)
+    base = V1_MODEL_DEFAULTS.get(mid)
+    if base is None:
+        return {"temperature": 1.0, "top_p": 0.95}, "high"
+    sampling = dict(base["sampling"])
+    effort = str(base.get("reasoning_effort") or "high")
+    qkey = _normalize_quant_tier_key(quant_id)
+    qov = V1_QUANT_OVERRIDES.get((mid, qkey))
+    if qov and isinstance(qov.get("sampling"), Mapping):
+        sampling = dict(qov["sampling"])
+    return sampling, effort
+
+
+def resolve_thinking_budget(
+    model_id: str,
+    *,
+    quant_id: Optional[str] = None,
+) -> int:
+    """Return V1.2.48 default thinking budget (0=unlimited for ik2, 8192 for glm53 Maya-XS, else 32768)."""
+    mid = normalize_model_key(model_id)
+    qkey = _normalize_quant_tier_key(quant_id)
+    qov = V1_QUANT_OVERRIDES.get((mid, qkey))
+    if qov and "thinking_budget" in qov:
+        return int(qov["thinking_budget"])
+    base = V1_MODEL_DEFAULTS.get(mid)
+    if base is None:
+        return V1_THINK_BUDGET_DEFAULT
+    return int(base.get("thinking_budget", V1_THINK_BUDGET_DEFAULT))
+
+
+def resolve_default_context(
+    model_id: str,
+    *,
+    quant_id: Optional[str] = None,
+    vram_gb: Optional[float] = None,
+    ram_gb: Optional[float] = None,
+    n_gpus: int = 1,
+    trained_ctx: Optional[int] = None,
+) -> int:
+    """Resolve out-of-the-box default context per model, quant, and available memory tier (preserving 1M max)."""
+    mid = normalize_model_key(model_id)
+    base = V1_MODEL_DEFAULTS.get(mid)
+    if base is None:
+        return 32768
+    qkey = _normalize_quant_tier_key(quant_id)
+    qov = V1_QUANT_OVERRIDES.get((mid, qkey))
+    ctx = int(qov["ctx_default"]) if (qov and "ctx_default" in qov) else int(base["ctx_default"])
+
+    vram = float(vram_gb) if vram_gb is not None and vram_gb >= 0 else None
+    ram = float(ram_gb) if ram_gb is not None and ram_gb >= 0 else None
+
+    if mid == "ik2" and vram is not None:
+        # V1 tools/ik2_fit.py: pick largest resident context in [32K..256K] with fp8 KV (~16 KiB/tok, 18.3 GiB base).
+        usable = max(0.0, vram - 0.5)
+        best = 32768
+        for cand in (32768, 65536, 131072, 262144):
+            need = 18.3 + (cand * 16384.0) / float(1 << 30)
+            if usable >= need:
+                best = cand
+        ctx = best
+    elif mid == "qwen4moe" and vram is not None:
+        # V1 tools/qwen4moe_setup.py: 131072 with q8 KV when roomy GPU (>= 24 GB); 32768 on tighter cards/CPU.
+        if vram >= 23.0:
+            ctx = 131072
+    elif mid == "ds4" and vram is not None and ram is not None:
+        # V1 DS4_DEFAULT_CONTEXT = 65536, scaling up to 262144 on roomy rigs (or 32768 on tight multi-GPU).
+        pool = vram + ram
+        if pool >= 260.0 and vram >= 40.0:
+            ctx = 262144
+        elif pool >= 180.0 and vram >= 24.0:
+            ctx = 131072
+        elif n_gpus > 1 and vram < 16.0:
+            ctx = 32768
+    elif mid == "hy4" and vram is not None:
+        # V1 HY4_DEFAULT_CONTEXT = 65536; step down on tight 8-12 GB cards so first launch fits smoothly.
+        if vram < 10.0:
+            ctx = 16384
+        elif vram < 15.0:
+            ctx = 32768
+    elif mid == "glm53" and qkey == "maya-xs" and vram is not None and vram < 20.0:
+        ctx = 32768
+
+    if trained_ctx is not None and trained_ctx > 0:
+        ctx = min(ctx, int(trained_ctx))
+    return max(4096, int(ctx))
+
+
+def resolve_drafter_defaults(
+    model_id: str,
+    *,
+    quant_id: Optional[str] = None,
+    backend: str = "cuda",
+    vram_gb: Optional[float] = None,
+    weights_gb: Optional[float] = None,
+    context_tokens: int = 32768,
+) -> Dict[str, Any]:
+    """Resolve V1.2.48-parity drafter mode, source, FITQ VRAM rule, and reservation defaults."""
+    mid = normalize_model_key(model_id)
+    base = V1_MODEL_DEFAULTS.get(mid, {})
+    be = normalize_backend(backend) or "cuda"
+    is_cpu = be == "cpu"
+    is_sycl = be == "sycl"
+
+    drafting = "off" if is_cpu else str(base.get("drafting_default", "auto"))
+    drafter = str(base.get("drafter_default", "mtp"))
+    mtp_source = "builtin"
+    reason = "cpu backend defaults drafting off" if is_cpu else "auto self-bench on first launch"
+
+    if mid == "qwen4moe":
+        if is_sycl:
+            drafting = "off"
+            reason = "qwen4moe drafting defaults off on Intel SYCL"
+        elif str(quant_id or "").strip().lower() == "fitq":
+            # V1 tools/qwen4moe_setup.py fitq_mtp(): use external Q8_0 MTP only when full model fits in VRAM.
+            w_gb = float(weights_gb) if weights_gb is not None else 17.8
+            kv_gb = 0.39 * max(1.0, float(context_tokens) / 32768.0)
+            if vram_gb is not None and float(vram_gb) >= (w_gb + kv_gb + 2.0 + 1.0):
+                mtp_source = "q8"
+                reason = "FITQ fits fully in VRAM with Q8_0 MTP file"
+            else:
+                mtp_source = "builtin"
+                reason = "FITQ uses built-in MTP layer to preserve VRAM expert residency"
+        else:
+            mtp_source = "q8"
+    elif mid == "glm53" and is_sycl:
+        drafting = "off"
+        reason = "glm53 drafting defaults off on Intel SYCL"
+    elif mid == "ik2" and vram_gb is not None and not is_cpu:
+        # V1 tools/ik2_fit.py: load drafter only when every expert remains resident in VRAM.
+        need_resident = 18.3 + (max(1, int(context_tokens)) * 16384.0) / float(1 << 30) + 0.9
+        if float(vram_gb) - 0.5 < need_resident:
+            reason = "ik2 drafter deferred because experts do not stay 100% resident in VRAM"
+
+    return {
+        "drafting": drafting,
+        "drafter": drafter,
+        "mtp_source": mtp_source,
+        "drafter_vram_gb": float(base.get("drafter_vram_gb", 0.0)),
+        "spec_min_p": float(base.get("spec_min_p", 0.5)),
+        "draft_window": int(base.get("draft_window", 4)),
+        "draft_floor": float(base.get("draft_floor", 0.5)),
+        "reason": reason,
+    }
+
+
+def resolve_model_defaults(
+    model_id: str,
+    *,
+    quant_id: Optional[str] = None,
+    backend: str = "cuda",
+    context_tokens: Optional[int] = None,
+    vram_gb: Optional[float] = None,
+    ram_gb: Optional[float] = None,
+    n_gpus: int = 1,
+    trained_ctx: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Single source of truth for V1.2.48-parity out-of-the-box model & quant defaults across all 6 models."""
+    mid = normalize_model_key(model_id)
+    base = V1_MODEL_DEFAULTS.get(mid)
+    if base is None:
+        raise UnknownModelError(f"unknown model id {model_id!r}")
+    be = normalize_backend(backend) or "cuda"
+    sampling, effort = resolve_sampling_defaults(mid, quant_id=quant_id)
+    budget = resolve_thinking_budget(mid, quant_id=quant_id)
+    ctx_def = (
+        int(context_tokens)
+        if context_tokens is not None and int(context_tokens) >= 16
+        else resolve_default_context(
+            mid, quant_id=quant_id, vram_gb=vram_gb, ram_gb=ram_gb, n_gpus=n_gpus, trained_ctx=trained_ctx
+        )
+    )
+    qkey = _normalize_quant_tier_key(quant_id)
+    qov = V1_QUANT_OVERRIDES.get((mid, qkey)) or {}
+
+    if be == "cpu":
+        kv_cfg = "auto"
+        kv_effective = "f16"
+    else:
+        kv_cfg = str(qov.get("kv_default") or base.get("kv_default") or "auto")
+        if mid == "nemochonk":
+            kv_effective = "q8" if ctx_def >= V1_NEMOCHONK_KV_AUTO_SWITCH else "f16"
+        elif mid == "hy4":
+            kv_effective = "q8" if ctx_def >= V1_HY4_KV_AUTO_Q8_THRESHOLD else "f16"
+        elif mid == "ik2":
+            kv_effective = "fp8"
+        elif mid == "glm53":
+            kv_effective = "f16"  # gpu_model safely upgrades q8->f16; int8 indexer keys enabled by default
+        elif mid == "ds4":
+            kv_effective = "mla_fp4" if (vram_gb is not None and vram_gb <= 24.0 and ctx_def >= 65536) else "f16"
+        else:
+            kv_effective = str(qov.get("kv_preferred") or base.get("kv_preferred") or "q8")
+
+    drafter = resolve_drafter_defaults(
+        mid, quant_id=quant_id, backend=be, vram_gb=vram_gb, context_tokens=ctx_def
+    )
+    return {
+        "model_id": mid,
+        "quant_id": str(quant_id or ""),
+        "sampling": sampling,
+        "reasoning_effort": effort,
+        "thinking_budget": budget,
+        "ablate_default": str(base.get("ablate_default", "off")),
+        "kv": kv_cfg,
+        "kv_effective": kv_effective,
+        "indexer_quant": bool(base.get("indexer_quant_default", False) and be != "cpu"),
+        "ctx_default": ctx_def,
+        "ctx_max": int(base.get("ctx_max", 1048576)),
+        "drafting": drafter["drafting"],
+        "drafter": drafter["drafter"],
+        "drafter_details": drafter,
+    }

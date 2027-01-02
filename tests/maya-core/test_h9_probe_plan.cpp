@@ -206,7 +206,7 @@ void test_six_in_scope_models_topologies() {
         req.model_id  = mid;
         req.context   = 32768;
         req.parallel  = 1;
-        req.kv_format = (mid == "nemochonk") ? "auto" : "q8";
+        req.kv_format = "q8";
         const auto plan = maya::exec::plan_model_fit(req, single_80g);
         verify_fit_plan_json_schema(plan, false);
         require(plan.in_scope, mid + " single: in_scope");
@@ -230,7 +230,7 @@ void test_six_in_scope_models_topologies() {
         req.model_id  = mid;
         req.context   = 65536;
         req.parallel  = 2;
-        req.kv_format = (mid == "nemochonk") ? "auto" : "q8";
+        req.kv_format = "q8";
         const auto plan = maya::exec::plan_model_fit(req, quad_5060ti);
         verify_fit_plan_json_schema(plan, false);
         require(plan.in_scope, mid + " 4xTP: in_scope");
@@ -254,7 +254,7 @@ void test_six_in_scope_models_topologies() {
         req.model_id  = mid;
         req.context   = 65536;
         req.parallel  = 2;
-        req.kv_format = (mid == "nemochonk") ? "auto" : "q8";
+        req.kv_format = "q8";
         const auto plan = maya::exec::plan_model_fit(req, asym_rig);
         verify_fit_plan_json_schema(plan, false);
         require(plan.in_scope, mid + " asym: in_scope");
@@ -570,10 +570,18 @@ void test_cli_probe_and_plan(const std::string &exe) {
         require(jm.get("draft_kv_row_bytes") && jm.get("draft_kv_row_bytes")->i == 1280, "cli plan nc mtp draft row == 1280 B");
         require(jm.get("draft_kv_mib") && jm.get("draft_kv_mib")->i == 40, "cli plan nc mtp 32k draft == 40 MiB");
 
-        for (const std::string &bad_kv : std::vector<std::string>{"--kv q8", "--k q8", "--v q8", "--k f16 --v f32"}) {
+        const auto r_q8 = run_cli_cmd(qexe + " --plan nemochonk --kv q8 --drafting mtp --context 32768 --parallel 1 --json");
+        require(r_q8.exit_code == 0 || r_q8.exit_code == 1, "--plan nemochonk q8 exit 0/1");
+        const auto jq8 = q4::fitq_parse_json(r_q8.stdout_text.data(), r_q8.stdout_text.size(), "cli_plan_nc_q8");
+        require(jq8.get("kv_format") && jq8.get("kv_format")->s == "q8", "cli plan nc q8 -> q8");
+        require(jq8.get("kv_row_bytes") && jq8.get("kv_row_bytes")->i == 680, "cli plan nc q8 row == 680 B");
+        require(jq8.get("draft_kv_format") && jq8.get("draft_kv_format")->s == "q8", "cli plan nc mtp draft format q8");
+        require(jq8.get("draft_kv_row_bytes") && jq8.get("draft_kv_row_bytes")->i == 680, "cli plan nc mtp q8 draft row == 680 B");
+
+        for (const std::string &bad_kv : std::vector<std::string>{"--kv q4_0", "--kv fp8", "--k q8 --v f16", "--k f16 --v f32"}) {
             const auto rq = run_cli_cmd(qexe + " --plan nemochonk " + bad_kv + " --json");
             require(rq.exit_code == 2, "--plan nemochonk " + bad_kv + " must exit 2");
-            const auto jq = q4::fitq_parse_json(rq.stdout_text.data(), rq.stdout_text.size(), "cli_plan_nc_q8");
+            const auto jq = q4::fitq_parse_json(rq.stdout_text.data(), rq.stdout_text.size(), "cli_plan_nc_bad_kv");
             require(jq.get("error") && jq.get("error")->is_str() && !jq.get("error")->s.empty(),
                     "--plan nemochonk " + bad_kv + " structured error");
         }
@@ -629,11 +637,26 @@ void test_nemochonk_kv_planning_agreement() {
         require(p.draft_kv_mib == 40u && p.kv_mib == 360u, "nc mtp draft 40 MiB, total KV 360 MiB");
     }
 
-    // Explicit Q8 and asymmetric K/V must fail cleanly with error.
+    // Explicit Q8 is supported on NemoChonk (680 B/row: 272 K + 272 V + 136 KI).
+    {
+        maya::exec::FitPlanRequest req{};
+        req.model_id   = "nemochonk";
+        req.context    = 32768;
+        req.parallel   = 1;
+        req.kv_format  = "q8";
+        req.mtp_active = true;
+        const auto p = maya::exec::plan_model_fit(req, big_gpu);
+        require(p.fits && p.kv_format == "q8" && p.draft_kv_active && p.draft_kv_format == "q8",
+                "nc mtp active q8");
+        require(p.kv_row_bytes == 680u && p.draft_kv_row_bytes == 680u, "nc mtp q8 row sizes 680/680");
+        require(p.draft_kv_mib == 22u && p.kv_mib == 192u, "nc mtp q8 draft 22 MiB, total KV 192 MiB");
+    }
+
+    // Unsupported formats and asymmetric K/V must fail cleanly with error.
     for (const auto &bad : std::vector<std::tuple<std::string, std::string, std::string>>{
-             {"q8", "", ""},
-             {"auto", "q8", ""},
-             {"auto", "", "q8"},
+             {"q4_0", "", ""},
+             {"fp8", "", ""},
+             {"auto", "q8", "f16"},
              {"auto", "f16", "f32"},
          }) {
         maya::exec::FitPlanRequest req{};
@@ -1453,8 +1476,19 @@ void test_r3_device_memory_ledger_and_oversubscription() {
                 "P1-1: 8 GiB discrete GPU reserve margin must align with runtime 1024 MiB driver margin");
 
         // P1-3: Canonical fp8 label round-trip on glm53 (must stay fp8, not collapse into f16;
-        // nemochonk enforces strict f16/f32-only KV via Track #12 resolve_nemochonk_kv_format).
+        // nemochonk enforces f16/q8/f32 KV via Track #12 resolve_nemochonk_kv_format).
         const auto hw_big = make_host(131072, {make_gpu(0, "nvidia", "Big GPU", "sm_120", 98304, 96000, 1000.0)});
+        {
+            maya::exec::FitPlanRequest req_nc_q8{};
+            req_nc_q8.model_id  = "nemochonk";
+            req_nc_q8.context   = 262144;
+            req_nc_q8.parallel  = 1;
+            req_nc_q8.kv_format = "q8";
+            const auto p_nc_q8  = maya::exec::plan_model_fit(req_nc_q8, hw_big);
+            require(p_nc_q8.fits && p_nc_q8.kv_format == "q8" && p_nc_q8.kv_row_bytes == 680,
+                    "nemochonk q8 KV must plan cleanly with kv_format=q8 and kv_row_bytes=680 (got " +
+                        p_nc_q8.kv_format + ", row_bytes=" + std::to_string(p_nc_q8.kv_row_bytes) + ")");
+        }
         maya::exec::FitPlanRequest req_fp8{};
         req_fp8.model_id  = "glm53";
         req_fp8.context   = 32768;
@@ -4262,6 +4296,125 @@ void test_nemochonk_tp2_tp4_and_gdp_head_split() {
     std::cout << "  PASS  h9/nemochonk_tp2_tp4_and_gdp_head_split\n";
 }
 
+void test_noncontiguous_gpu_split_reconciliation() {
+    using namespace maya::exec;
+
+    auto make_planned = [](const std::vector<int> &dev_indices, const std::vector<int> &layers) {
+        EffectiveExecutionPlan p{};
+        p.backend       = "hip";
+        p.gpu_count     = static_cast<int32_t>(dev_indices.size());
+        p.n_ctx         = 8192;
+        p.batch_seq_max = 1;
+        p.kv_k_type     = "f16";
+        p.kv_v_type     = "f16";
+        p.layer_counts  = layers;
+        for (int idx : dev_indices) {
+            CalibrationDeviceIdentity d{};
+            d.index   = idx;
+            d.backend = "hip";
+            p.devices.push_back(d);
+        }
+        return p;
+    };
+
+    auto check_case = [&](const std::string &tag,
+                          const std::vector<int> &plan_devs,
+                          const std::vector<int> &plan_layers,
+                          const std::string &desc,
+                          bool expect_match,
+                          const std::string &expect_err_substr = {}) {
+        q4::backend_info bi{};
+        bi.name        = "hip";
+        bi.gpus        = static_cast<int32_t>(plan_devs.size());
+        bi.n_ctx       = 8192;
+        bi.n_seq_max   = 1;
+        bi.kv_type     = "f16";
+        bi.description = desc;
+
+        const EffectiveExecutionPlan obs =
+            extract_observed_execution_plan(bi, "hip", -1, 0, /*allow_unpopulated_module_vram=*/true);
+        const EffectiveExecutionPlan planned = make_planned(plan_devs, plan_layers);
+        std::string why;
+        const PlanReconcileOutcome out = reconcile_execution_plans_ex(planned, obs, why);
+        if (expect_match) {
+            require(out == PlanReconcileOutcome::exact_match,
+                    tag + ": expected exact_match, got mismatch: " + why);
+            require(obs.module_observed_ordinals == plan_devs,
+                    tag + ": observed ordinals must preserve physical devs=[...]");
+        } else {
+            require(out == PlanReconcileOutcome::mismatch,
+                    tag + ": expected mismatch, but reconciled cleanly");
+            if (!expect_err_substr.empty()) {
+                require(why.find(expect_err_substr) != std::string::npos,
+                        tag + ": expected error containing '" + expect_err_substr + "', got '" + why + "'");
+            }
+        }
+    };
+
+    // 1. Non-contiguous --gpus 0,3 lead-helper with 0-based logical [0, 1] -> reconciles cleanly.
+    check_case("lh_noncontig_03_logical_01", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs "
+               "[devs=[0,3] split=[lead-helper[head=tail](lead=gpu0:20L[embed+kv], helper=gpu1:20L[8GiB])] exec=gpu]",
+               true);
+
+    // 2. Non-contiguous --gpus 0,3 lead-helper with reversed logical [1, 0] -> reconciles cleanly.
+    check_case("lh_noncontig_03_logical_10", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs "
+               "[devs=[0,3] split=[lead-helper[head=lead](lead=gpu1:20L[embed+head+kv], helper=gpu0:20L[8GiB])] exec=gpu]",
+               true);
+
+    // 3. Non-contiguous --gpus 0,2,3 lead-helper with helper_tp=2 using logical [0, 1, 2] -> reconciles cleanly.
+    check_case("lh_noncontig_023_helper_tp_logical", {0, 2, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 3 hip GPUs "
+               "[devs=[0,2,3] split=[lead-helper[head=lead,ds4_rhelper_tp=2(auto)]"
+               "(lead=gpu0:20L[embed+head+kv], helper_tp=2(gpu1+gpu2):20L[16GiB])] exec=gpu]",
+               true);
+
+    // 4. Non-contiguous --gpus 0,3 hy4-expert-helper with logical [0, 1] -> reconciles cleanly.
+    check_case("hy4_eh_noncontig_03_logical_01", {0, 3}, {},
+               "module hy4 (hy_v4_flash, 42 layers) on 2 hip GPUs "
+               "[devs=[0,3] split=[hy4-expert-helper(lead=gpu0[42L dense+kv+hot-exp],helper=gpu1[cold-exp])] exec=gpu]",
+               true);
+
+    // 5. Non-contiguous --gpus 0,3 ordered split=[gpu0:20L,gpu1:20L] (logical) and [gpu0:20L,gpu3:20L] (physical).
+    check_case("split_noncontig_03_logical_01", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs [devs=[0,3] split=[gpu0:20L,gpu1:20L] exec=gpu]",
+               true);
+    check_case("split_noncontig_03_physical_03", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs [devs=[0,3] split=[gpu0:20L,gpu3:20L] exec=gpu]",
+               true);
+
+    // 6. Reject genuine physical-ordinal mismatches on non-contiguous devs=[0,3].
+    check_case("lh_noncontig_03_bad_phys_02", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs "
+               "[devs=[0,3] split=[lead-helper[head=tail](lead=gpu0:20L[embed+kv], helper=gpu2:20L[8GiB])] exec=gpu]",
+               false, "disagrees with lead-helper device list");
+    check_case("hy4_eh_noncontig_03_bad_phys_02", {0, 3}, {},
+               "module hy4 (hy_v4_flash, 42 layers) on 2 hip GPUs "
+               "[devs=[0,3] split=[hy4-expert-helper(lead=gpu0[42L dense+kv+hot-exp],helper=gpu2[cold-exp])] exec=gpu]",
+               false, "disagrees with hy4-expert-helper device list");
+    check_case("split_noncontig_03_bad_phys_02", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs [devs=[0,3] split=[gpu0:20L,gpu2:20L] exec=gpu]",
+               false, "order disagrees with split");
+
+    // 7. Reject count mismatch (devs=[0,3] vs 3 devices in lead-helper).
+    check_case("lh_noncontig_03_count_mismatch", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs "
+               "[devs=[0,3] split=[lead-helper[head=lead,ds4_rhelper_tp=2(auto)]"
+               "(lead=gpu0:20L[embed+head+kv], helper_tp=2(gpu1+gpu2):20L[16GiB])] exec=gpu]",
+               false, "disagrees with lead-helper device list");
+
+    // 8. Reject reversed ordered split on both non-contiguous devs=[0,3] and contiguous devs=[1,0].
+    check_case("split_noncontig_03_reversed_10", {0, 3}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs [devs=[0,3] split=[gpu1:20L,gpu0:20L] exec=gpu]",
+               false, "order disagrees with split");
+    check_case("split_contig_10_reversed_01", {1, 0}, {20, 20},
+               "module ds4 (deepseek4, 40 layers) on 2 hip GPUs [devs=[1,0] split=[gpu0:20L,gpu1:20L] exec=gpu]",
+               false, "order disagrees with split");
+
+    std::cout << "  PASS  h9/noncontiguous_gpu_split_reconciliation\n";
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -4315,6 +4468,7 @@ int main(int argc, char **argv) {
             }
         }
         test_nemochonk_tp2_tp4_and_gdp_head_split();
+        test_noncontiguous_gpu_split_reconciliation();
 
         std::string exe;
         std::string self_dir_str;

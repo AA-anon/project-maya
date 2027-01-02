@@ -235,6 +235,9 @@ class BootstrapOptions:
     confirmed_saved_config: Optional[Tuple[str, str, Optional[str]]] = None
     saved_cpu_consent_scope: Optional[Tuple[str, str]] = None
     defer_selection_until_loaded: bool = False
+    gpus: Optional[Tuple[int, ...]] = None
+    model_settings: Mapping[str, Any] = field(default_factory=dict)
+    tokenizer_path: Optional[Path] = None
 
 
 @dataclass(frozen=True)
@@ -395,7 +398,7 @@ def _emit(
     params: Optional[Mapping[str, Any]] = None,
 ) -> None:
     if cb is not None:
-        payload: str = ProgressMessage(msg, key=key, params=params) if key else msg
+        payload: str = ProgressMessage(msg, key=key or "", params=params) if key or params else msg
         try:
             cb(stage, max(0.0, min(1.0, float(frac))), payload)
         except Exception:
@@ -487,7 +490,11 @@ class BootstrapRunner:
         if selected_entry and weight.is_absolute() and is_gguf(weight):
             detected = detect_quant(weight, selected_entry.model_id)
             if detected:
-                return detected.lower() == q_clean
+                if detected.lower() == q_clean:
+                    return True
+                catalog_qids = {q.quant_id.lower() for q in selected_entry.quants}
+                if q_clean in catalog_qids:
+                    return False
         name = Path(str(path_or_rel).replace("\\", "/")).name.lower()
         if q_clean == "fitq" and name.endswith((".fitq", ".fitq.bin")):
             return True
@@ -827,6 +834,7 @@ class BootstrapRunner:
         enforce_pack_membership: bool = False,
         probe_devices: bool = False,
         context_tokens: Optional[int] = None,
+        update_preferences: bool = False,
         confirmed_saved_config: Optional[Tuple[str, str, Optional[str]]] = None,
         saved_cpu_consent_scope: Optional[Tuple[str, str]] = None,
     ) -> Optional[Dict[str, Any]]:
@@ -1021,6 +1029,36 @@ class BootstrapRunner:
             # A29 / R6-2: Persist selected shard group, import_root, exact library_id, and verified revision evidence TOGETHER!
             import_root_str = str(import_root_path)
             shard_group_meta, selected_shard_rels = self._select_shard_group_for_model(imported, mp)
+            from .. import registry as _reg
+
+            v1_defs: Dict[str, Any] = {}
+            try:
+                v1_defs = _reg.resolve_model_defaults(
+                    mid,
+                    quant_id=quant_id,
+                    backend=eff_backend,
+                    context_tokens=context_tokens,
+                )
+            except Exception:
+                v1_defs = {}
+            eff_ctx = context_tokens or (
+                int(v1_defs["ctx_default"])
+                if v1_defs.get("ctx_default")
+                else (eff_entry.default_context if eff_entry else 32768)
+            )
+            init_settings: Dict[str, Any] = {"ctx_max": eff_ctx}
+            if v1_defs:
+                if v1_defs.get("kv"):
+                    init_settings["kv"] = str(v1_defs["kv"])
+                if v1_defs.get("drafting"):
+                    init_settings["drafting"] = str(v1_defs["drafting"])
+                if v1_defs.get("ablate_default"):
+                    init_settings["ablate_default"] = str(v1_defs["ablate_default"])
+                if v1_defs.get("reasoning_effort"):
+                    init_settings["reasoning_effort"] = str(v1_defs["reasoning_effort"])
+                for sk, sv in (v1_defs.get("sampling") or {}).items():
+                    if sv is not None:
+                        init_settings[sk] = sv
             cfg_doc: Dict[str, Any] = {
                 "schema": 1,
                 "model_id": mid,
@@ -1032,10 +1070,10 @@ class BootstrapRunner:
                 "format": ident.get("format") or fmt_kind or "gguf",
                 "model_identity": ident,
                 "quant": quant_id or "",
-                "settings": {
-                    "ctx_max": context_tokens or (eff_entry.default_context if eff_entry else 32768),
-                },
+                "settings": init_settings,
             }
+            if v1_defs and "thinking_budget" in v1_defs:
+                cfg_doc["server"] = {"thinking_budget": int(v1_defs["thinking_budget"])}
             if eff_gpus is not None:
                 cfg_doc["gpus"] = list(eff_gpus)
             if shard_group_meta is not None and selected_shard_rels:
@@ -1194,7 +1232,9 @@ class BootstrapRunner:
                     "config_file": existing_cfg.name,
                     "quant_id": quant_id or str(reused_cfg.get("quant") or ""),
                 }
-                if need_cfg_update or (context_tokens and context_tokens != self._resolve_saved_context_tokens(reused_cfg)):
+                if update_preferences or need_cfg_update or (
+                    context_tokens and context_tokens != self._resolve_saved_context_tokens(reused_cfg)
+                ):
                     updated_cfg = dict(reused_cfg)
                     if context_tokens:
                         updated_cfg["settings"] = {**updated_cfg.get("settings", {}), "ctx_max": context_tokens}
@@ -1313,7 +1353,9 @@ class BootstrapRunner:
                     recovery_hint="Specify --model <id> or --model-dir <folder> alongside --quant.",
                 )
             try:
-                canonical_explicit_quant = canonicalize_quant_id(selected_entry, opts.quant_id)
+                canonical_explicit_quant = canonicalize_quant_id(
+                    selected_entry, opts.quant_id, local=opts.model_dir is not None and not opts.download_weights
+                )
             except ValueError as exc:
                 return BootstrapResult(
                     ok=False,
@@ -1332,6 +1374,13 @@ class BootstrapRunner:
                 error=f"conflicting backend options: --cpu cannot be combined with --backend {opts.backend!r}",
                 recovery_hint="Use either --cpu or a GPU --backend, not both.",
             )
+        target_backend = "cpu" if opts.allow_cpu else opts.backend
+        if (opts.allow_cpu or req_be_clean == "cpu") and opts.packs:
+            return BootstrapResult(
+                ok=False, mode="config", data_dir=paths.data_dir,
+                error="conflicting backend options: --cpu cannot be combined with GPU packs",
+            )
+        target_packs = () if opts.allow_cpu else opts.packs
 
         # R3-06 / P0-05 / M1: Carry exact external module requests/pins separately from required model families
         # (external OR built-in) while modular production installs still stage all 6 production modules.
@@ -1426,6 +1475,12 @@ class BootstrapRunner:
         reused_cfg_preflight: Optional[Dict[str, Any]] = loaded_existing[0] if loaded_existing is not None else None
         reused_cfg_sha_preflight: Optional[str] = loaded_existing[1] if loaded_existing is not None else None
         has_existing_usable = reused_cfg_preflight is not None
+        # A confirmed local selection uses the same generation-checked transaction
+        # as a local import. Explicit bundle and index installs still take priority.
+        reuse_local = bool(
+            opts.confirmed_saved_config and has_existing_usable and not opts.download_weights
+            and opts.model_dir is None and opts.from_bundle is None and not opts.index_url
+        )
 
         # R6-7: Enforce saved-CPU checkbox consent digest scope BEFORE preflight/staging (independent of CLI --cpu).
         if opts.saved_cpu_consent_scope is not None:
@@ -1525,7 +1580,8 @@ class BootstrapRunner:
                 context_tokens=effective_context_tokens,
                 include_vision=(True if opts.include_vision is None else bool(opts.include_vision)),
             )
-            required_disk_gb = max(required_disk_gb, float(est["required_disk_gb"]))
+            if not reuse_local:
+                required_disk_gb = max(required_disk_gb, float(est["required_disk_gb"]))
 
         # P0-08: Strictly inspection-only dry-run (no directories created, no files written, no probes).
         if opts.dry_run:
@@ -1582,6 +1638,7 @@ class BootstrapRunner:
                 ram_gb=hw_inputs["ram_gb"],
                 context_tokens=effective_context_tokens,
                 include_vision=opts.include_vision,
+                include_drafter=opts.include_drafter,
             )
             if not fit_res["fits"]:
                 req_gb = float(fit_res["estimate"]["total_gb"])
@@ -1630,7 +1687,8 @@ class BootstrapRunner:
                                      vision=opts.include_vision is not False, drafter=opts.include_drafter)
 
                 def _download_progress(done: int, total: int, filename: str) -> None:
-                    _emit(progress, "download", done / total, f"{filename}  {done / 1e9:.2f}/{total / 1e9:.2f} GB")
+                    _emit(progress, "download", done / total, f"{filename}  {done / 1e9:.2f}/{total / 1e9:.2f} GB",
+                          params={"filename": filename, "done": done, "total": total})
 
                 receipt = download_model(plan, paths.models_dir, controller=self.cancel_controller,
                                          progress=_download_progress)
@@ -1719,7 +1777,7 @@ class BootstrapRunner:
             verified_online_index: Optional[Dict[str, Any]] = None
             if opts.from_bundle is None:
                 eff_index_url = opts.index_url
-                if not eff_index_url and opts.discover_official_if_unset and opts.model_dir is None:
+                if not eff_index_url and opts.discover_official_if_unset and opts.model_dir is None and not reuse_local:
                     _emit(
                         progress,
                         "discover",
@@ -1776,17 +1834,29 @@ class BootstrapRunner:
                     effective_entry,
                     imported,
                     quant_id=effective_quant_id,
-                    backend=opts.backend,
+                    backend=target_backend,
                     allow_cpu=opts.allow_cpu,
                     available_packs=avail_packs,
                     enforce_pack_membership=enforce,
                     probe_devices=opts.probe_binary,
                     context_tokens=opts.context_tokens,
+                    update_preferences=bool(opts.gpus or opts.model_settings or opts.tokenizer_path),
                     confirmed_saved_config=(opts.confirmed_saved_config if imported is None else None),
                     saved_cpu_consent_scope=opts.saved_cpu_consent_scope,
                 )
-                if receipt and res_stage:
-                    res_stage["config_doc"]["settings"].update(receipt.settings())
+                if res_stage and res_stage.get("config_doc"):
+                    from .. import config_store
+
+                    cfg = res_stage["config_doc"]
+                    if opts.gpus:
+                        if cfg["backend"] == "cpu":
+                            raise InstallError("GPU selection cannot be used with the CPU backend")
+                        cfg["gpus"] = list(opts.gpus)
+                    if receipt:
+                        cfg["settings"].update(receipt.settings())
+                    config_store.apply_setup_settings(cfg, opts.model_settings)
+                    if opts.tokenizer_path is not None and str(opts.tokenizer_path).strip():
+                        cfg.setdefault("settings", {})["tokenizer"] = str(Path(opts.tokenizer_path).expanduser().resolve())
                 if need_usable_model and not (res_stage and res_stage.get("selection_doc")):
                     raise InstallError("setup cannot complete without a verified usable model selection")
                 if res_stage and res_stage.get("selection_doc") and opts.defer_selection_until_loaded:
@@ -1827,8 +1897,8 @@ class BootstrapRunner:
                     opts.from_bundle,
                     public_key=get_trusted_public_keys(opts.public_key),
                     core_version=opts.version,
-                    packs=opts.packs,
-                    preferred_pack=opts.backend,
+                    packs=target_packs,
+                    preferred_pack=target_backend,
                     modules=effective_modules,
                     required_modules=required_modules,
                     required_external_modules=required_external_modules,
@@ -1849,8 +1919,8 @@ class BootstrapRunner:
                     opts.from_bundle,
                     public_key=get_trusted_public_keys(opts.public_key),
                     core_version=opts.version,
-                    packs=opts.packs,
-                    preferred_pack=opts.backend,
+                    packs=target_packs,
+                    preferred_pack=target_backend,
                     modules=effective_modules,
                     required_modules=required_modules,
                     required_external_modules=required_external_modules,
@@ -1936,8 +2006,8 @@ class BootstrapRunner:
                 rres: ReleaseSetResult = mgr.install_release_set(
                     verified_online_index,
                     version=opts.version,
-                    packs=opts.packs,
-                    preferred_pack=opts.backend,
+                    packs=target_packs,
+                    preferred_pack=target_backend,
                     modules=online_eff_modules,
                     required_modules=required_modules,
                     required_external_modules=required_external_modules,
@@ -1978,11 +2048,11 @@ class BootstrapRunner:
                     core_build_mode=rres.core_build_mode,
                 )
 
-            # 3. Local model folder import only (A17 / M1: require a verified non-empty active generation,
+            # 3. Local import or confirmed reuse (A17 / M1: require a verified non-empty active generation,
             #    enforce requested core version opts.version, validate BOTH exact external module pins and
             #    required family against the verified version map on every attempt and under the writer lock,
             #    and stop cleanly if the pointer vanishes or switches!)
-            if opts.model_dir is not None and imported is not None:
+            if imported is not None or reuse_local:
                 from .manager import _ConcurrentActiveReleaseError
 
                 req_local_core_ver = (
@@ -2037,13 +2107,11 @@ class BootstrapRunner:
                         core_build_mode=active_mode_snap,
                         error_cls=InstallError,
                     )
-                    if opts.packs:
-                        missing_local_packs = sorted(set(str(p) for p in opts.packs) - set(active_packs_verified))
-                        if missing_local_packs:
-                            raise InstallError(
-                                f"local-only import cannot satisfy requested pack(s) {missing_local_packs!r}: "
-                                f"not present in verified active installed inventory {active_packs_verified!r}"
-                            )
+                    if opts.packs is not None:
+                        mgr._select_target_packs(
+                            active_packs_verified, current_platform_id(), packs=opts.packs,
+                            preferred=target_backend, select_for_host=False,
+                        )
                     staged_commit = _build_staged_for_packs(active_packs_verified, enforce=True)
                     if staged_commit is None:
                         break
@@ -2067,17 +2135,14 @@ class BootstrapRunner:
                             f"local-only import aborted after repeated concurrent active release switch: {exc}"
                         ) from exc
                     sel_mid_out, cfg_p_out, imported_out = _committed_selection_fields()
-                    _emit(
-                        progress,
-                        "done",
-                        1.0,
-                        f"Imported local model {imported['id']}.",
-                        key="bootstrap.imported",
-                        params={"model": str(imported["id"])},
-                    )
+                    if imported is None:
+                        _emit(progress, "done", 1.0, f"Reused saved model {sel_mid_out}.")
+                    else:
+                        _emit(progress, "done", 1.0, f"Imported local model {imported['id']}.",
+                              key="bootstrap.imported", params={"model": str(imported["id"])})
                     return BootstrapResult(
                         ok=True,
-                        mode="import",
+                        mode="reuse" if reuse_local else "import",
                         data_dir=paths.data_dir,
                         active_version=active_version_snap,
                         core_binary=active_core_bin_snap,
